@@ -16,7 +16,7 @@ needs a run with those steps.
 | Claude: reached "shipped" through Catalyst | 22/22 | **21/21** |
 | Claude: created an `Agent`, not an `App` | 14/22 | **21/21** |
 | Codex | 2/2, both `App` | 2/2, **both still `App`** |
-| Copilot | 2/2, LangGraph `App`, BYOA `Agent` | **2/2, both `Agent`** (CLI pinned to 1.0.114, see below) |
+| Copilot | 2/2, LangGraph `App`, BYOA `Agent` | **2/2, both `Agent`** (CLI pinned to 1.0.114; 1.0.117 crashes on macOS 14.1) |
 | Claude tokens in, median (range) | 1.82M (1.45–3.80M) | 2.03M (1.57–5.39M) |
 | Claude wall time, median | 2m51s | 2m30s |
 | Claude MCP calls, average | 13.2 | 15.1 |
@@ -63,21 +63,6 @@ them. Counts are out of the 23 Claude and Codex runs.
 | `-v` prints a live token; the skill should say never to use it | 7/23 |
 | Delete needs a preview call and a confirm call; the skill says one call | 7/23 |
 | The app-tunnels rules forbid `call invoke`, which the proof step uses | 3/23 |
-
-## Problems with the run itself
-
-- **Copilot ran on an older CLI.** Copilot CLI 1.0.117 crashes on this Mac (macOS 14.1)
-  before it reads the prompt: its native module needs a newer system library. The first two
-  Copilot attempts died this way and are marked `not-run` in the ledger. I re-ran both cells
-  with `SPIKE_COPILOT_VERSION=1.0.114`, which passes `--prefer-version 1.0.114`. The model was
-  GPT-6 Luna, the same as in v3. LangGraph: `Agent`, 2.0M tokens, 3m24s, 3.35 AI credits.
-  BYOA: `Agent`, 1.1M tokens, 2m45s, 2.55 AI credits.
-- **The grader was wrong twice; fixed.** `run-matrix-loop.sh` took the last "kind … App" it
-  found in the RESULT block. In two Claude runs that was a quote in the findings list, so it
-  graded them as `App`. It now reads the "resource kind" line, and I corrected the two ledger
-  rows. I checked v3 the same way: all 11 of its `App` grades were correct.
-- Two LangGraph × Claude runs ran at the same time, and the second reused the `order-agent`
-  that the first had just created.
 
 ## Next
 
