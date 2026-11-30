@@ -256,6 +256,10 @@ What to check:
    When it really is 1, say so as a platform default and describe the shape that works:
    one broker, many topics; one store, many keys. Do not call it a free-tier limit and do
    not suggest an upgrade — no plan upgrade raises it.
+4. If an app or agent fails at startup with `max topics reached`, the managed pub/sub is at
+   its topic cap, which `diagrid_get_usage` does not show. Topics left by earlier runs are
+   the usual cause. See `diagrid-deploy` section 1: tell the user, and ask them to remove
+   the topics they no longer use.
 
 An MCP server is the same shape of problem with one extra trap: a **disabled** MCP server
 reports `ready`, because disabled is a fully reconciled state. Its message says it is
@@ -294,6 +298,17 @@ not retry at all, because a permanent refusal retried presents to the user as a 
 
 Give the user a link to the resource you are talking about, so they can look at what you
 looked at. This is what makes a withheld field an honest answer rather than a dead end.
+Print each link in this format, with an empty line before and after it:
+
+```
+Open <the resource> in the Diagrid console:
+
+  https://catalyst.diagrid.io/<route>
+```
+
+The first line says what the link opens. The URL goes alone on its own line, indented two
+spaces, with nothing before or after it. Do not write it as a markdown link with a label,
+because the Claude Code terminal shows only the label, and do not wrap it in backticks.
 
 The console for the production server is `https://catalyst.diagrid.io`. If you cannot build a link you trust, give
 the identifiers in plain text.

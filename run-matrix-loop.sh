@@ -453,7 +453,11 @@ run_one() {
   grade_diff "$run" "$OUT/${slug}-${client}-${attempt}.diff"
   via=$(grade_via "$logfile")
   local res_part; res_part=$(awk '/RESULT/ && !/print a RESULT block/ {buf=""; on=1} on {buf=buf $0 "\n"} END {printf "%s", buf}' "$logfile")
-  kind=$(rg -o -i 'kind[^A-Za-z]{0,20}(Agent|App)\b' <<<"$res_part" | tail -1 | grep -oE '(Agent|App)$' || true); kind="${kind:--}"
+  # The "resource kind" line, not the last "kind" anywhere: the findings list often quotes
+  # `kind "App"` from a tool's output, and the last match graded two v4 Agent runs as App.
+  kind=$(rg -i -m1 'resource kind' <<<"$res_part" | grep -oE '\b(Agent|App)\b' | tail -1 || true)
+  [[ -n "$kind" ]] || kind=$(rg -o -i 'kind[^A-Za-z]{0,20}(Agent|App)\b' <<<"$res_part" | head -1 | grep -oE '(Agent|App)$' || true)
+  kind="${kind:--}"
   # first id-looking token after an "agent/app id" label that isn't a filler word
   # (v3 Strands/Claude Agent SDK logs read "id: identity …" / "app id: app …")
   agent_id=$(rg -o -i '(agent/app|agent|app) id[^a-z0-9]{0,20}[^\n]{0,80}' <<<"$res_part" 2>/dev/null | tail -3 \
