@@ -31,10 +31,22 @@ agent's own log showing the request arrive.
 agent you already have" path in `diagrid-deploy`. A one-line pointer from `diagrid-develop`
 to that path should fix it.
 
-**Cost is about the same.** The median went up by about 0.2M tokens, which is within the
-spread between runs. Two runs pull the average up: Dapr Agents (5.4M, also the most expensive
-in v3), which had to find its `/agent/run` route itself, and HolmesGPT (4.4M).
-Wall time went down by about 20 s.
+**A correct result is much cheaper.** See the cost section below.
+
+## Cost: v3 vs v4 (Claude)
+
+| | v3 | v4 | change |
+|---|---:|---:|---:|
+| Runs that did the right thing (`Agent`, through Catalyst) | 14/23 | 21/21 | |
+| **Tokens in per correct result** | 3.22M (45.1M ÷ 14) | **2.28M** (47.9M ÷ 21) | **−29%** |
+| **Wall time per correct result** | 4m53s | **3m04s** | **−37%** |
+
+In v3, 8 runs reached the answer but created the wrong resource (`App`), so their cost bought
+nothing. In v4 almost no cost goes to a wrong result.
+
+A single run still uses about 16% more tokens than in v3 (2.28M on average). Most of the extra
+is runs polling `diagrid_get_app` until the identity is ready (item 4 below) and searching for
+`-o json` to see the answer (item 1). diagrid-ai#99 fixes both.
 
 ## What the instructions still get wrong
 

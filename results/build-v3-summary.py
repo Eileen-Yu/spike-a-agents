@@ -322,7 +322,7 @@ def build():
         "- **Claude 21/21, all `Agent`** (v3: 14/22 `Agent`). The CAP-2876 fix works for Claude.",
         "- **Codex 2/2, both still `App`.** It follows `diagrid-develop` and never reaches the connect path in `diagrid-deploy`.",
         "- **Copilot not tested:** CLI 1.0.117 crashes at start on macOS 14.1.",
-        "- **Cost about the same:** Claude median 2.03M tokens in (v3 1.82M), 2m30s (v3 2m51s).",
+        "- **Cost per correct result** (`Agent`, through Catalyst): **29% fewer tokens** (3.22M → 2.28M) and **37% less time** (4m53s → 3m04s). [Details](plugin-quality-v4/REPORT.md#cost-v3-vs-v4-claude).",
         "- 8 instruction gaps left (proof step hides the answer 20/23, Agent endpoint unexplained 12/23, readiness 12/23, ...). Fixes are in review in diagrid-ai#99.",
         "",
         "Everything below is the **v3** run (2026-11-19), the baseline v4 is compared against.",
