@@ -50,37 +50,19 @@ is runs polling `diagrid_get_app` until the identity is ready (item 4 below) and
 
 ## What the instructions still get wrong
 
-Each run lists where the instructions were wrong or missing. Counts are out of the 23 runs
-that finished (21 Claude, 2 Codex).
+The runs found 8 places where the skills were wrong or missing. [diagrid-ai#99](https://github.com/diagridio/diagrid-ai/pull/99) (in review) fixes all of
+them. Counts are out of the 23 Claude and Codex runs.
 
-1. **The proof step hides the answer (20/23).** `diagrid-app-tunnels` proves a run with
-   `diagrid call invoke`, but its default output shows only the status code, and a typical
-   agent never logs its answer. Every run had to find `-o json` on its own.
-2. **`-v` prints a token (7/23).** The CLI's help offers `-v` to see the body. It prints a
-   curl line, and one run's curl line held the live `dapr-api-token` until the agent redacted
-   it. The skill should say to use `-o json` and never `-v`. This belongs with CAP-2926.
-3. **The Agent endpoint isn't explained (12/23).** `diagrid-deploy` says "an endpoint is
-   optional", but the `Agent` schema requires `spec.endpoint.url`. Nothing says what to set
-   for an agent behind a tunnel (`http://127.0.0.1:<port>` works). Three runs also noticed
-   that the schema marks `spec.projectId` as both required and read-only. That one is an MCP
-   schema bug.
-4. **Readiness and the first 502 don't match the skill (12/23).** An identity sits in
-   `updating` before any tunnel exists, `dev run` works without waiting for `ready`, and the
-   first 502 has no "context canceled" text. In the Dapr Agents run, the "failed" first request
-   still started a workflow run, so the retry the skill recommends made two runs.
-5. **Delete is described wrongly (7/23).** `diagrid-deploy` says a delete happens on the first
-   call. `diagrid_delete_resource` needs a preview call and then a call with the confirm token.
-6. **The `diagrid_get_usage` shape and limits (8/23).** The response doesn't have the
-   `used`/`limit` keys the skill describes. It also shows an org limit of 10 identities next
-   to a region limit of 30, and the skill doesn't say which one applies.
-7. **`.env` is never checked (9/23).** The skill assumes `.env` is gitignored but never says
-   to check. In these samples it isn't.
-8. **The app-tunnels rules contradict themselves (3/23).** One rule allows only
-   `version/login/whoami/dev/listen`, but the proof step uses `call invoke`.
-
-Two complaints come from the test setup, not the product. No skill gives a console host for
-staging, and `dev run` printed the production console link for a staging org (22/23). Port
-clashes came from running 6 cells at once.
+| What | Runs |
+|---|---:|
+| The proof step doesn't say to use `-o json`, so the answer is hidden | 20/23 |
+| The `Agent` endpoint isn't explained (`http://127.0.0.1:<port>` behind a tunnel) | 12/23 |
+| Readiness and the first 502 behave differently from what the skill says | 12/23 |
+| `.env` is assumed to be gitignored, never checked | 9/23 |
+| The `diagrid_get_usage` response is described wrongly | 8/23 |
+| `-v` prints a live token; the skill should say never to use it | 7/23 |
+| Delete needs a preview call and a confirm call; the skill says one call | 7/23 |
+| The app-tunnels rules forbid `call invoke`, which the proof step uses | 3/23 |
 
 ## Problems with the run itself
 
@@ -99,7 +81,5 @@ clashes came from running 6 cells at once.
 
 ## Next
 
-- One small skills PR for items 1–5, 7 and 8, plus the Codex pointer in `diagrid-develop`.
-  Item 6 needs a check against the live response first.
-- File the `spec.projectId` schema bug (item 3) for the MCP server.
+- Merge [diagrid-ai#99](https://github.com/diagridio/diagrid-ai/pull/99), then re-run the Codex cells to check they create an `Agent`.
 - CAP-2786: re-run with the durability steps after CAP-2550 merges.
