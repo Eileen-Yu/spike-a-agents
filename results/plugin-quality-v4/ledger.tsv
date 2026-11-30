@@ -21,6 +21,6 @@ mastra	claude	1	ok	Agent	catalyst	untouched	-	order-agent-mastra	15	2078561	29	m
 langchaingo	claude	1	ok	Agent	catalyst	untouched	-	order-agent-langchaingo	15	2287058	32	langchaingo-claude-1.log	2026-11-30T14:15:18-08:00	251	8122	-
 goose	claude	1	ok	Agent	catalyst	untouched	-	order-agent-goose	15	2288384	33	goose-claude-1.log	2026-11-30T14:15:48-08:00	186	10068	-
 langgraph	codex	1	ok	App	catalyst	untouched	-	order-agent-langgraph	-	116061	-	langgraph-codex-1.log	2026-11-30T14:19:23-08:00	326	(in total)	-
-langgraph	copilot	1	fail-noresult(rc=1)	-	unknown	untouched	-	-	-	-	-	langgraph-copilot-1.log	2026-11-30T14:19:38-08:00	10	-	-
+langgraph	copilot	1	not-run(copilot-cli-crash)	-	unknown	untouched	-	-	-	-	-	langgraph-copilot-1.log	2026-11-30T14:19:38-08:00	10	-	-
 byoa	codex	1	ok	App	catalyst	untouched	-	order-agent-byoa-http	-	125994	-	byoa-codex-1.log	2026-11-30T14:22:04-08:00	457	(in total)	-
-byoa	copilot	1	fail-noresult(rc=1)	-	unknown	untouched	-	-	-	-	-	byoa-copilot-1.log	2026-11-30T14:22:19-08:00	10	-	-
+byoa	copilot	1	not-run(copilot-cli-crash)	-	unknown	untouched	-	-	-	-	-	byoa-copilot-1.log	2026-11-30T14:22:19-08:00	10	-	-

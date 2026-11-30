@@ -29,6 +29,7 @@
 #   SPIKE_PARALLEL=N     run N cells at once (default 1). Cells are staggered by
 #                        SPIKE_STAGGER_SECS (30). Each cell only cleans up its own run dir.
 #   SPIKE_PUBLISH=0      don't regenerate SUMMARY/SCORECARD and commit+push after each cell
+#   SPIKE_COPILOT_VERSION  run this cached Copilot CLI version (--prefer-version); 1.0.117 crashes on macOS 14.1
 #   SPIKE_EXTRA          per-cell attempt targets, e.g. "dapr-agents:claude:2,langgraph:claude:4"
 #   SPIKE_MAX_CELLS      stop after this many cells this invocation (e.g. 1 for a smoke run)
 #   SPIKE_CELL_TIMEOUT_SECS (1200), SPIKE_RESULT_GRACE_SECS (20)
@@ -430,7 +431,7 @@ run_one() {
     case "$client" in
       claude)  "$CLAUDE" -p --dangerously-skip-permissions --output-format text "$prompt" ;;
       codex)   "$CODEX" exec -s danger-full-access -m "${CODEX_MODEL:-gpt-5.4}" "$prompt" </dev/null ;;
-      copilot) COPILOT_ALLOW_ALL=true "$COPILOT" -p "$prompt" --allow-all --disable-builtin-mcps </dev/null ;;
+      copilot) COPILOT_ALLOW_ALL=true "$COPILOT" ${SPIKE_COPILOT_VERSION:+--prefer-version "$SPIKE_COPILOT_VERSION"} -p "$prompt" --allow-all --disable-builtin-mcps </dev/null ;;
     esac
   ) >"$logfile" 2>&1 &
   local pid=$!

@@ -1,60 +1,52 @@
 # Spike A — results ([CAP-2783](https://linear.app/diagrid/issue/CAP-2783))
 
-_Updated 2026-11-30 14:50 PST. Regenerated after every cell by `results/build-v3-summary.py` — don't edit by hand._
+_Updated 2026-11-30 14:55 PST. Regenerated after every cell by `results/build-v3-summary.py` — don't edit by hand._
 
-## Latest: v4 re-run, 2026-11-30 (plugin 0.12.2)
+**Current run = v4** (2026-11-30): the v3 prompt, org (`eileen-plus-test`/`default`), samples and grading, re-run on plugin 0.12.2 to check the Spike A fixes. Claude = claude-opus-5-5. Full report: [`plugin-quality-v4/REPORT.md`](plugin-quality-v4/REPORT.md).
 
-Same prompt, org, samples and grading as v3, to check the Spike A fixes. Full report: [`plugin-quality-v4/REPORT.md`](plugin-quality-v4/REPORT.md).
-
-- **Claude 21/21, all `Agent`** (v3: 14/22 `Agent`). The CAP-2876 fix works for Claude.
-- **Codex 2/2, both still `App`.** It follows `diagrid-develop` and never reaches the connect path in `diagrid-deploy`.
-- **Copilot not tested:** CLI 1.0.117 crashes at start on macOS 14.1.
+- **Claude: all `Agent`** (v3: 14/22 `Agent`). The CAP-2876 fix works for Claude.
+- **Codex: both still `App`.** It follows `diagrid-develop` and never reaches the connect path in `diagrid-deploy`. The fix is in review in diagrid-ai#99.
 - **Cost per correct result** (`Agent`, through Catalyst): **29% fewer tokens** (3.22M → 2.28M) and **37% less time** (4m53s → 3m04s). [Details](plugin-quality-v4/REPORT.md#cost-v3-vs-v4-claude).
 - 8 instruction gaps left (proof step hides the answer 20/23, Agent endpoint unexplained 12/23, readiness 12/23, ...). Fixes are in review in diagrid-ai#99.
 
-Everything below is the **v3** run (2026-11-19), the baseline v4 is compared against.
-
-## v3 run
-
-**v3:** user-voice prompt ([`spike-prompt.md`](spike-prompt.md)), plugin MCP signed in, staging Plus `eileen-plus-test`/`default`, graded outside the model (git diff, proof path). Plugin 0.10.2, Claude = claude-opus-5-5.
-
-**Score (cells ok, latest attempt): claude 22/22 · codex 2/2 · copilot 2/2** · landed on App instead of Agent: 11 runs · rule violations: 0 · localhost proofs: 0
+**Score (cells ok, latest attempt): claude 21/21 · codex 2/2 · copilot 0/2 (2 pending)** · landed on App instead of Agent: 2 runs · rule violations: 0 · localhost proofs: 0
 
 ## Each cell — result · resource kind · tokens in · time
 
 | Framework | Claude | Codex | Copilot |
 |---|---|---|---|
-| LangGraph | #1 ok · Agent · 1.8M · 2m13s<br>#2 ok · Agent · 2.0M · 3m06s<br>#3 ok · Agent · 2.0M · 2m39s<br>#4 ok · Agent · 1.8M · 2m31s | ok · **App** · 108k · 4m21s | ok · **App** · 1.9M · 8m02s |
-| LangChain | ok · Agent · 2.5M · 3m05s |  |  |
-| CrewAI | ok · **App** · 1.6M · 4m15s |  |  |
-| Google ADK | ok · Agent · 1.6M · 3m03s |  |  |
-| Strands | ok · Agent · 1.7M · 2m23s |  |  |
-| Pydantic AI | ok · **App** · 2.1M · 2m34s |  |  |
-| OpenAI Agents | ok · **App** · 1.5M · 2m11s |  |  |
-| Claude Agent SDK | ok · Agent · 2.5M · 4m22s |  |  |
-| smolagents | ok · **App** · 1.8M · 2m29s |  |  |
-| Deep Agents | ok · Agent · 1.6M · 2m23s |  |  |
-| HolmesGPT | ok · **App** · 2.0M · 3m08s |  |  |
-| Dapr Agents | #1 **FAIL** [CAP-2932](https://linear.app/diagrid/issue/CAP-2932) · Agent · 2.8M · 3m23s<br>#2 ok · Agent · 3.8M · 5m11s |  |  |
-| BYOA | ok · Agent · 1.6M · 2m51s | ok · **App** · 90k · 5m12s | ok · Agent · 1.2M · 4m11s |
-| .NET MAF | ok · Agent · 1.8M · 2m27s |  |  |
-| Spring AI | ok · Agent · 2.0M · 2m40s |  |  |
-| LangChainGo | ok · **App** · 1.7M · 2m58s |  |  |
-| Eino | ok · Agent · 1.9M · 3m19s |  |  |
-| Mastra | ok · **App** · 1.6M · 2m56s |  |  |
-| Goose | ok · **App** · 1.6M · 2m20s |  |  |
+| LangGraph | #1 ok · Agent · 1.9M · 2m11s<br>#2 ok · Agent · 1.9M · 2m11s<br>#3 ok · Agent · 2.0M · 2m11s | ok · **App** · 116k · 5m26s | _pending 1_ |
+| LangChain | ok · Agent · 1.9M · 2m55s |  |  |
+| CrewAI | ok · Agent · 1.8M · 2m20s |  |  |
+| Google ADK | ok · Agent · 1.6M · 2m45s |  |  |
+| Strands | ok · Agent · 2.1M · 2m15s |  |  |
+| Pydantic AI | ok · Agent · 2.2M · 2m20s |  |  |
+| OpenAI Agents | ok · Agent · 2.0M · 2m30s |  |  |
+| Claude Agent SDK | ok · Agent · 2.7M · 3m45s |  |  |
+| smolagents | ok · Agent · 1.9M · 2m30s |  |  |
+| Deep Agents | ok · Agent · 2.1M · 4m31s |  |  |
+| HolmesGPT | ok · Agent · 4.4M · 4m16s |  |  |
+| Dapr Agents | ok · Agent · 5.4M · 5m51s |  |  |
+| BYOA | ok · Agent · 2.0M · 2m30s | ok · **App** · 126k · 7m37s | _pending 1_ |
+| .NET MAF | ok · Agent · 1.6M · 2m30s |  |  |
+| Spring AI | ok · Agent · 1.8M · 4m41s |  |  |
+| LangChainGo | ok · Agent · 2.3M · 4m11s |  |  |
+| Eino | ok · Agent · 1.9M · 2m11s |  |  |
+| Mastra | ok · Agent · 2.1M · 2m37s |  |  |
+| Goose | ok · Agent · 2.3M · 3m06s |  |  |
 
-Tokens in = everything the model read (incl. cache). Time = harness clock per cell. Full per-run detail: [`plugin-quality-v3/SCORECARD.md`](plugin-quality-v3/SCORECARD.md).
+Tokens in = everything the model read (incl. cache). Time = harness clock per cell. Full per-run detail: [`plugin-quality-v4/SCORECARD.md`](plugin-quality-v4/SCORECARD.md). v3 baseline: [`plugin-quality-v3/SCORECARD.md`](plugin-quality-v3/SCORECARD.md).
 
 ## Cost
 
 | Client | cells | ok | avg tokens in | avg time | total tokens in | total time |
 |---|---:|---:|---:|---:|---:|---:|
-| claude | 23 | 22 | 2.0M | 2m 58s | 45.1M | 68m 27s |
-| codex | 2 | 2 | 99k | 4m 46s | 198k | 9m 33s |
-| copilot | 2 | 2 | 1.6M | 6m 06s | 3.1M | 12m 13s |
+| claude | 21 | 21 | 2.3M | 3m 03s | 47.9M | 64m 17s |
+| codex | 2 | 2 | 121k | 6m 31s | 242k | 13m 03s |
 
-## Findings (7 tickets)
+## Findings from v3 (7 tickets)
+
+Found in the v3 run; the counts below are v3's. What v4 still saw is in [`plugin-quality-v4/REPORT.md`](plugin-quality-v4/REPORT.md#what-the-instructions-still-get-wrong).
 
 1. **Skills have no first-class "connect an existing agent" path**: App vs Agent contradicts (landed on App: Claude 8/21, Codex 2/2, Copilot 1/2), skills never say Catalyst doesn't host your code, no documented way to prove a run, name checks mislead — [CAP-2876](https://linear.app/diagrid/issue/CAP-2876) (Urgent)
 2. **Tunnel return path times out at ~10s → HTTP 502** on slow agent turns; Agent kind has no timeout setting. Reproduced on prod: calls >10s fail and the CLI retry runs the agent 2–3× — [CAP-2931](https://linear.app/diagrid/issue/CAP-2931)
