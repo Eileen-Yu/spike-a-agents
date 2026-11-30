@@ -16,7 +16,7 @@ needs a run with those steps.
 | Claude: reached "shipped" through Catalyst | 22/22 | **21/21** |
 | Claude: created an `Agent`, not an `App` | 14/22 | **21/21** |
 | Codex | 2/2, both `App` | 2/2, **both still `App`** |
-| Copilot | 2/2 | **not tested**: the CLI crashed at start (see below) |
+| Copilot | 2/2, LangGraph `App`, BYOA `Agent` | **2/2, both `Agent`** (CLI pinned to 1.0.114, see below) |
 | Claude tokens in, median (range) | 1.82M (1.45–3.80M) | 2.03M (1.57–5.39M) |
 | Claude wall time, median | 2m51s | 2m30s |
 | Claude MCP calls, average | 13.2 | 15.1 |
@@ -84,10 +84,12 @@ clashes came from running 6 cells at once.
 
 ## Problems with the run itself
 
-- **Copilot wasn't tested.** Copilot CLI auto-updated to 1.0.117. That version's native
-  module needs a newer system library than this Mac's macOS 14.1, so it crashed before
-  reading the prompt. Pinning an older version didn't work: the loader downloads 1.0.117
-  again. Both Copilot cells need a re-run on a newer macOS, or after GitHub fixes the build.
+- **Copilot ran on an older CLI.** Copilot CLI 1.0.117 crashes on this Mac (macOS 14.1)
+  before it reads the prompt: its native module needs a newer system library. The first two
+  Copilot attempts died this way and are marked `not-run` in the ledger. I re-ran both cells
+  with `SPIKE_COPILOT_VERSION=1.0.114`, which passes `--prefer-version 1.0.114`. The model was
+  GPT-6 Luna, the same as in v3. LangGraph: `Agent`, 2.0M tokens, 3m24s, 3.35 AI credits.
+  BYOA: `Agent`, 1.1M tokens, 2m45s, 2.55 AI credits.
 - **The grader was wrong twice; fixed.** `run-matrix-loop.sh` took the last "kind … App" it
   found in the RESULT block. In two Claude runs that was a quote in the findings list, so it
   graded them as `App`. It now reads the "resource kind" line, and I corrected the two ledger
@@ -100,5 +102,4 @@ clashes came from running 6 cells at once.
 - One small skills PR for items 1–5, 7 and 8, plus the Codex pointer in `diagrid-develop`.
   Item 6 needs a check against the live response first.
 - File the `spec.projectId` schema bug (item 3) for the MCP server.
-- Re-run the two Copilot cells once the CLI runs here.
 - CAP-2786: re-run with the durability steps after CAP-2550 merges.

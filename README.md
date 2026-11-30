@@ -4,7 +4,7 @@
 
 ## Result (v4, 2026-11-30)
 
-**Claude 21/21, all created an `Agent` · Codex 2/2, both still `App` · Copilot not tested** (CLI crashes on macOS 14.1). The CAP-2876 fix works for Claude: in v3 (2026-11-19) 11/27 runs created an App instead of an Agent. A correct connect (Claude) now costs **29% fewer tokens and 37% less time** than in v3, because almost no run is wasted on the wrong resource.
+**Claude 21/21 and Copilot 2/2, all created an `Agent` · Codex 2/2, both still `App`.** The CAP-2876 fix works for Claude and Copilot: in v3 (2026-11-19) 11/27 runs created an App instead of an Agent. A correct connect (Claude) now costs **29% fewer tokens and 37% less time** than in v3, because almost no run is wasted on the wrong resource.
 
 | | |
 |---|---|
