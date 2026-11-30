@@ -8,6 +8,7 @@
 
 | | |
 |---|---|
+| Re-run on plugin 0.12.2 (v4, 2026-11-30): Claude 21/21, all `Agent` | [`results/plugin-quality-v4/REPORT.md`](results/plugin-quality-v4/REPORT.md) |
 | One-page results (matrix, cost, findings) | [`results/SUMMARY.md`](results/SUMMARY.md) |
 | Findings with evidence counts → 7 tickets | [`results/plugin-quality-v3/FINDINGS.md`](results/plugin-quality-v3/FINDINGS.md) |
 | Every run (tokens, time, MCP calls, diff, RESULT) | [`results/plugin-quality-v3/SCORECARD.md`](results/plugin-quality-v3/SCORECARD.md) |
