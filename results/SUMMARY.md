@@ -1,8 +1,22 @@
 # Spike A — results ([CAP-2783](https://linear.app/diagrid/issue/CAP-2783))
 
-_Updated 2026-11-20 17:00 PST. Regenerated after every cell by `results/build-v3-summary.py` — don't edit by hand._
+_Updated 2026-11-30 14:45 PST. Regenerated after every cell by `results/build-v3-summary.py` — don't edit by hand._
 
-**Current run = v3:** user-voice prompt ([`spike-prompt.md`](spike-prompt.md)), plugin MCP signed in, staging Plus `eileen-plus-test`/`default`, graded outside the model (git diff, proof path). Plugin 0.10.2, Claude = claude-opus-5-5.
+## Latest: v4 re-run, 2026-11-30 (plugin 0.12.2)
+
+Same prompt, org, samples and grading as v3, to check the Spike A fixes. Full report: [`plugin-quality-v4/REPORT.md`](plugin-quality-v4/REPORT.md).
+
+- **Claude 21/21, all `Agent`** (v3: 14/22 `Agent`). The CAP-2876 fix works for Claude.
+- **Codex 2/2, both still `App`.** It follows `diagrid-develop` and never reaches the connect path in `diagrid-deploy`.
+- **Copilot not tested:** CLI 1.0.117 crashes at start on macOS 14.1.
+- **Cost about the same:** Claude median 2.03M tokens in (v3 1.82M), 2m30s (v3 2m51s).
+- 8 instruction gaps left (proof step hides the answer 20/23, Agent endpoint unexplained 12/23, readiness 12/23, ...). Fixes are in review in diagrid-ai#99.
+
+Everything below is the **v3** run (2026-11-19), the baseline v4 is compared against.
+
+## v3 run
+
+**v3:** user-voice prompt ([`spike-prompt.md`](spike-prompt.md)), plugin MCP signed in, staging Plus `eileen-plus-test`/`default`, graded outside the model (git diff, proof path). Plugin 0.10.2, Claude = claude-opus-5-5.
 
 **Score (cells ok, latest attempt): claude 22/22 · codex 2/2 · copilot 2/2** · landed on App instead of Agent: 11 runs · rule violations: 0 · localhost proofs: 0
 

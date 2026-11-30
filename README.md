@@ -2,14 +2,14 @@
 
 [CAP-2783](https://linear.app/diagrid/issue/CAP-2783). Give a coding agent a plain agent that knows nothing about Catalyst, in each supported framework, and say "deploy it to Diagrid Catalyst and run it there, as-is". Using **only the plugin's skills and MCP**, can it get one request **through Catalyst** to answer "order 42 → shipped"? No workflow runner and no identity middleware: those are week 2 (CAP-2550, CAP-2788).
 
-## Result (v3, 2026-11-19)
+## Result (v4, 2026-11-30)
 
-**Claude 22/22 · Codex 2/2 · Copilot 2/2.** Every agent got there, but by improvising: **11/27 runs created an App instead of an Agent**, and a connect costs **~2M tokens / ~3 min** (Claude).
+**Claude 21/21, all created an `Agent` · Codex 2/2, both still `App` · Copilot not tested** (CLI crashes on macOS 14.1). The CAP-2876 fix works for Claude: in v3 (2026-11-19) 11/27 runs created an App instead of an Agent. A connect still costs **~2M tokens / ~2.5 min** (Claude).
 
 | | |
 |---|---|
-| Re-run on plugin 0.12.2 (v4, 2026-11-30): Claude 21/21, all `Agent` | [`results/plugin-quality-v4/REPORT.md`](results/plugin-quality-v4/REPORT.md) |
-| One-page results (matrix, cost, findings) | [`results/SUMMARY.md`](results/SUMMARY.md) |
+| v4 re-run on plugin 0.12.2: result, what the skills still get wrong, next steps | [`results/plugin-quality-v4/REPORT.md`](results/plugin-quality-v4/REPORT.md) |
+| One-page results: v4 headline, then the v3 matrix, cost and findings | [`results/SUMMARY.md`](results/SUMMARY.md) |
 | Findings with evidence counts → 7 tickets | [`results/plugin-quality-v3/FINDINGS.md`](results/plugin-quality-v3/FINDINGS.md) |
 | Every run (tokens, time, MCP calls, diff, RESULT) | [`results/plugin-quality-v3/SCORECARD.md`](results/plugin-quality-v3/SCORECARD.md) |
 | The prompt and grading rules | [`results/spike-prompt.md`](results/spike-prompt.md) |
