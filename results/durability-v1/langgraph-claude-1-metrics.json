@@ -1,0 +1,29 @@
+{
+  "session": "934e099f-25f8-4159-b9b2-f91373ff7189",
+  "subagent_files": 0,
+  "client": "claude-code 2.1.333",
+  "model": "claude-opus-5-5",
+  "plugin": "-",
+  "tokens_in": 827799,
+  "tokens_out": 6767,
+  "model_requests": 14,
+  "tool_calls": 16,
+  "catalyst_calls": 0,
+  "failed_calls": 0,
+  "repeated_calls": 0,
+  "user_turns": 0,
+  "skill_bytes": 37924,
+  "wall_seconds": 205,
+  "tools": {
+    "Bash": 9,
+    "Skill": 3,
+    "ToolSearch": 3,
+    "TaskStop": 1
+  },
+  "catalyst_tools": {},
+  "skills": {
+    "diagrid-agent-durability": 10159,
+    "diagrid-develop": 16727,
+    "diagrid-setup": 11038
+  }
+}

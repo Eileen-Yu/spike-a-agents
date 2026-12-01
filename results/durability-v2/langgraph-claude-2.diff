@@ -1,0 +1,144 @@
+ .gitignore     |    5 +
+ main.py        |   88 +-
+ pyproject.toml |    1 +
+ uv.lock        | 2809 +++++++++++++++++++++++++++++++++++++++++++++++++-------
+ 4 files changed, 2545 insertions(+), 358 deletions(-)
+
+diff --git a/main.py b/main.py
+index c88eafb..e8d4e9e 100644
+--- a/main.py
++++ b/main.py
+@@ -1,10 +1,22 @@
+ """Order-status agent built with LangGraph, served over HTTP.
+ 
+-POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
+-Needs OPENAI_API_KEY. Run: uv run main.py
++POST /run {"prompt": "What's the status of order 42?"} -> {"run_id": "...", "answer": "..."}
++GET  /run/{run_id} -> status (and answer once done) of a run, e.g. after a crash.
++
++Durable on Diagrid: the graph runs as a Dapr workflow via DaprWorkflowGraphRunner, so each
++model call and tool call is a recorded step. If the process dies mid-run, the run resumes
++from its last completed step when the process starts again.
++
++Needs OPENAI_API_KEY plus DAPR_API_TOKEN, DAPR_GRPC_ENDPOINT, DAPR_HTTP_ENDPOINT
++(from diagrid_get_connection). Run: uv run main.py
+ """
+ 
++import json
++import logging
+ import os
++import time
++import uuid
++from contextlib import asynccontextmanager
+ 
+ import uvicorn
+ from fastapi import FastAPI
+@@ -13,8 +25,13 @@ from langchain_core.tools import tool
+ from langchain_openai import ChatOpenAI
+ from langgraph.graph import START, MessagesState, StateGraph
+ from langgraph.prebuilt import ToolNode, tools_condition
++from diagrid.agent.langgraph import DaprWorkflowGraphRunner
++from fastapi import HTTPException
+ from pydantic import BaseModel
+ 
++logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
++log = logging.getLogger("order-agent")
++
+ MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+ SYSTEM = "You are a customer support agent. Use your tools to answer questions about orders."
+ 
+@@ -41,22 +58,79 @@ builder.add_conditional_edges("agent", tools_condition)
+ builder.add_edge("tools", "agent")
+ graph = builder.compile()
+ 
++# Test-only hook, off by default: pause before each node so a crash test has a window
++# to kill the process mid-run. It does not change the agent's model, prompt or tools.
++_PAUSE = float(os.getenv("CRASH_TEST_PAUSE_SECONDS", "0"))
++if _PAUSE:
++    for _name, _node in graph.nodes.items():
++        if _name.startswith("__"):
++            continue
++        _orig = _node.bound
++
++        def _paused(state, config, _orig=_orig, _name=_name):
++            log.info("node %s: starting (pausing %.0fs for crash test)", _name, _PAUSE)
++            time.sleep(_PAUSE)
++            return _orig.invoke(state, config=config)
++
++        from langchain_core.runnables import RunnableLambda
++
++        _node.bound = RunnableLambda(_paused)
++
++runner = DaprWorkflowGraphRunner(graph=graph, name="order-agent-durable", instructions=SYSTEM)
++
++
++def _last_message(output: dict) -> str:
++    messages = (output or {}).get("messages") or []
++    return messages[-1].get("content", "") if messages else ""
++
++
++async def ask(prompt: str, run_id: str) -> str:
++    async for event in runner.run_async(
++        input={"messages": [HumanMessage(prompt)]}, workflow_id=run_id, thread_id=run_id
++    ):
++        kind = event["type"]
++        if kind == "workflow_started":
++            log.info("run started: %s", run_id)
++        elif kind == "workflow_completed":
++            return _last_message(event.get("output"))
++        elif kind in ("workflow_failed", "workflow_error", "workflow_terminated"):
++            raise HTTPException(502, f"run {run_id} {kind}: {event.get('error')}")
++    raise HTTPException(502, f"run {run_id} ended without a result")
++
+ 
+-async def ask(prompt: str) -> str:
+-    result = await graph.ainvoke({"messages": [HumanMessage(prompt)]})
+-    return result["messages"][-1].content
++@asynccontextmanager
++async def lifespan(_app: FastAPI):
++    # start() registers the workflow worker; runs in flight when the process died resume here.
++    runner.start()
++    try:
++        yield
++    finally:
++        runner.shutdown()
+ 
+ 
+-app = FastAPI()
++app = FastAPI(lifespan=lifespan)
+ 
+ 
+ class RunRequest(BaseModel):
+     prompt: str
++    run_id: str | None = None
+ 
+ 
+ @app.post("/run")
+ async def run(req: RunRequest) -> dict:
+-    return {"answer": await ask(req.prompt)}
++    run_id = req.run_id or f"order-run-{uuid.uuid4().hex[:12]}"
++    return {"run_id": run_id, "answer": await ask(req.prompt, run_id)}
++
++
++@app.get("/run/{run_id}")
++async def get_run(run_id: str) -> dict:
++    state = runner._workflow_client.get_workflow_state(instance_id=run_id)
++    if state is None:
++        raise HTTPException(404, f"run {run_id} not found")
++    result = {"run_id": run_id, "status": state.runtime_status.name}
++    if state.serialized_output:
++        result["answer"] = _last_message(json.loads(state.serialized_output).get("output"))
++    return result
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/pyproject.toml b/pyproject.toml
+index d1d7f38..478e0ac 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -7,4 +7,5 @@ dependencies = [
+     "uvicorn",
+     "langgraph>=1.2",
+     "langchain-openai>=1.8",
++    "diagrid[langgraph]>=0.5.4",
+ ]

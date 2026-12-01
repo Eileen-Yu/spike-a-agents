@@ -15,8 +15,8 @@ needs a run with those steps.
 |---|---|---|
 | Claude: reached "shipped" through Catalyst | 22/22 | **21/21** |
 | Claude: created an `Agent`, not an `App` | 14/22 | **21/21** |
-| Codex | 2/2, both `App` | 2/2, **both still `App`** |
-| Copilot | 2/2, LangGraph `App`, BYOA `Agent` | **2/2, both `Agent`** (CLI pinned to 1.0.114; 1.0.117 crashes on macOS 14.1) |
+| Codex | 2/2, both `App` | 2/2; LangGraph still `App`, BYOA `Agent` on the 12-01 re-run |
+| Copilot | 2/2, LangGraph `App`, BYOA `Agent` | **2/2, both `Agent`** (Copilot CLI 1.0.114) |
 | Claude tokens in, median (range) | 1.82M (1.45–3.80M) | 2.03M (1.57–5.39M) |
 | Claude wall time, median | 2m51s | 2m30s |
 | Claude MCP calls, average | 13.2 | 15.1 |
@@ -26,10 +26,13 @@ needs a run with those steps.
 runs: 21/21 created an `Agent`. Each run also proved its request through Catalyst, with the
 agent's own log showing the request arrive.
 
-**Codex didn't pick up the fix.** Both Codex runs created an `App`. Codex loaded
-`diagrid-develop`, which says to create the App first, and it never reached the "connect an
-agent you already have" path in `diagrid-deploy`. A one-line pointer from `diagrid-develop`
-to that path should fix it.
+**Codex only half picked up the fix.** Codex also reads user-level skills from
+`~/.agents/skills`, and on 11-30 that copy was from 11-18, so both of its runs that day used
+old skills and created an `App`. I updated that copy to the same commit and re-ran both on
+12-01: BYOA created an `Agent`, and LangGraph still created an `App`. LangGraph read
+`diagrid-agent-scaffold` and `diagrid-develop`, which both start from a new app, and never
+reached the "connect an agent you already have" path in `diagrid-deploy`. diagrid-ai#98 removes
+`diagrid-agent-scaffold`, and diagrid-ai#99 points `diagrid-develop` at that path.
 
 **A correct result is much cheaper.** See the cost section below.
 

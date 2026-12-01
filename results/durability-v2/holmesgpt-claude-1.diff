@@ -1,0 +1,182 @@
+ .gitignore     |    5 +
+ main.py        |  124 +++++-
+ pyproject.toml |    7 +
+ uv.lock        | 1277 ++++++++++++++++++++++++++++++++++++++++++++++++++++----
+ 4 files changed, 1306 insertions(+), 107 deletions(-)
+
+diff --git a/main.py b/main.py
+index b60ca64..789f4f7 100644
+--- a/main.py
++++ b/main.py
+@@ -1,54 +1,132 @@
+-"""Order-status agent built with HolmesGPT, served over HTTP.
++"""Order-status agent built with HolmesGPT, served over HTTP, durable on Diagrid.
+ 
+-HolmesGPT is a CLI agent, so this calls `holmes ask` with a custom toolset
+-(toolsets.yaml) and reads the answer from its JSON output.
++The HolmesGPT agent loop (same model, same system prompt, same custom toolset in
++toolsets.yaml) runs as a Dapr Workflow through Diagrid's HolmesGPT adapter: every
++model call and every tool call is a recorded workflow activity. If this process
++dies mid-run, the run resumes from its last recorded step when the process
++comes back, instead of starting over.
+ 
+-POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
+-Needs OPENAI_API_KEY. Run: uv run main.py
++POST /run {"prompt": "What's the status of order 42?"}
++    -> {"run_id": "...", "status": "completed", "answer": "..."}
++    Optional "run_id" in the body lets the caller pick the run id up front.
++GET  /run/{run_id} -> current status, and the answer once completed
++    (a crash drops the open POST /run request; the run itself carries on, so
++    read it back here).
++
++Needs OPENAI_API_KEY, plus DAPR_API_TOKEN / DAPR_GRPC_ENDPOINT /
++DAPR_HTTP_ENDPOINT for the Diagrid connection. Run: uv run main.py
+ """
+ 
+ import asyncio
+ import json
+ import os
+ import tempfile
++import uuid
++from contextlib import asynccontextmanager
+ from pathlib import Path
++from typing import Optional
++
++# The adapter's event tape needs a state store; use the project's managed KV store.
++os.environ.setdefault("HOLMES_EVENTS_STORE", "kvstore")
+ 
+ import uvicorn
++import yaml
++from dapr.ext.workflow import DaprWorkflowClient, WorkflowStatus
++from diagrid.agent.holmesgpt import DaprWorkflowHolmesRunner
+ from fastapi import FastAPI, HTTPException
+ from pydantic import BaseModel
+ 
++import inspect
++
++from holmes.core.tools_utils.tool_executor import ToolExecutor
++
++# Compatibility shim: diagrid 0.5.4's HolmesGPT adapter passes
++# include_restricted= to ToolExecutor.get_all_tools_openai_format, a parameter
++# HolmesGPT dropped around 0.35 (0.46 returns every tool, which is what
++# include_restricted=True asked for). Drop the argument when it is not accepted.
++_get_all_tools = ToolExecutor.get_all_tools_openai_format
++if "include_restricted" not in inspect.signature(_get_all_tools).parameters:
++
++    def _get_all_tools_compat(self, *args, include_restricted=None, **kwargs):
++        return _get_all_tools(self, *args, **kwargs)
++
++    ToolExecutor.get_all_tools_openai_format = _get_all_tools_compat
++
+ MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+ TOOLSETS = Path(__file__).with_name("toolsets.yaml")
++AGENT_NAME = os.getenv("AGENT_NAME", "order-agent-holmesgpt")
++
++
++def _holmes_config() -> Path:
++    """Equivalent of `holmes ask --custom-toolsets toolsets.yaml` as a config file."""
++    cfg = Path(tempfile.gettempdir()) / f"{AGENT_NAME}-holmes-config.yaml"
++    cfg.write_text(yaml.safe_dump({"custom_toolsets": [str(TOOLSETS.resolve())]}))
++    return cfg
+ 
+ 
+-async def ask(prompt: str) -> str:
+-    with tempfile.TemporaryDirectory() as tmp:
+-        out = Path(tmp) / "result.json"
+-        proc = await asyncio.create_subprocess_exec(
+-            "holmes", "ask", prompt,
+-            "--model", MODEL,
+-            "--custom-toolsets", str(TOOLSETS),
+-            "--no-interactive",
+-            "--json-output-file", str(out),
+-            stdout=asyncio.subprocess.PIPE,
+-            stderr=asyncio.subprocess.STDOUT,
+-        )
+-        output, _ = await proc.communicate()
+-        if proc.returncode != 0 or not out.exists():
+-            raise HTTPException(status_code=500, detail=output.decode()[-2000:])
+-        return json.loads(out.read_text()).get("result") or ""
++runner = DaprWorkflowHolmesRunner(
++    name=AGENT_NAME,
++    config_path=_holmes_config(),
++    model=MODEL,
++    # Same toolset tags `holmes ask` uses on the CLI.
++    toolset_tags=["core", "cli"],
++)
++wf_client: Optional[DaprWorkflowClient] = None
+ 
+ 
+-app = FastAPI()
++@asynccontextmanager
++async def lifespan(_: FastAPI):
++    global wf_client
++    # start() registers the workflow worker; runs in flight when the process
++    # died are picked up again here.
++    runner.start()
++    wf_client = DaprWorkflowClient()
++    try:
++        yield
++    finally:
++        runner.shutdown()
++
++
++app = FastAPI(lifespan=lifespan)
+ 
+ 
+ class RunRequest(BaseModel):
+     prompt: str
++    run_id: Optional[str] = None
++
++
++def _answer(output: dict) -> str:
++    final = output.get("final") or {}
++    return final.get("content") or ""
++
++
++def _read(run_id: str) -> dict:
++    state = wf_client.get_workflow_state(run_id)
++    if state is None:
++        raise HTTPException(status_code=404, detail=f"run {run_id} not found")
++    body = {"run_id": run_id, "status": state.runtime_status.name.lower()}
++    if state.runtime_status == WorkflowStatus.COMPLETED and state.serialized_output:
++        out = state.serialized_output
++        body["answer"] = _answer(json.loads(out) if isinstance(out, str) else out)
++    elif state.runtime_status == WorkflowStatus.FAILED:
++        body["error"] = getattr(state.failure_details, "message", None)
++    return body
+ 
+ 
+ @app.post("/run")
+ async def run(req: RunRequest) -> dict:
+-    return {"answer": await ask(req.prompt)}
++    run_id = req.run_id or f"order-{uuid.uuid4().hex[:12]}"
++    try:
++        # Same prompt `holmes ask` builds, scheduled as a durable workflow.
++        output = await asyncio.to_thread(runner.ask, req.prompt, workflow_id=run_id)
++    except RuntimeError as e:
++        raise HTTPException(status_code=500, detail={"run_id": run_id, "error": str(e)})
++    return {"run_id": run_id, "status": "completed", "answer": _answer(output)}
++
++
++@app.get("/run/{run_id}")
++async def get_run(run_id: str) -> dict:
++    return _read(run_id)
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/pyproject.toml b/pyproject.toml
+index e5b9d92..f3b5a00 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -6,4 +6,11 @@ dependencies = [
+     "fastapi",
+     "uvicorn",
+     "holmesgpt>=0.46",
++    "diagrid[holmesgpt]>=0.5.4",
+ ]
++
++[tool.uv]
++# holmesgpt pins uvicorn<0.41 while diagrid's agent-core extra needs >=0.41;
++# the two ranges never overlap, so force the newer uvicorn. Same for cachetools
++# (holmesgpt <6, dapr-agents >=6.1).
++override-dependencies = ["uvicorn>=0.41.0", "cachetools>=6.1.0,<8"]

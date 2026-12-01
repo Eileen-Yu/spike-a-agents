@@ -1,0 +1,125 @@
+ .gitignore     |    5 +
+ main.py        |   73 +-
+ pyproject.toml |    1 +
+ uv.lock        | 2809 +++++++++++++++++++++++++++++++++++++++++++++++++-------
+ 4 files changed, 2529 insertions(+), 359 deletions(-)
+
+diff --git a/main.py b/main.py
+index c88eafb..01dc6ef 100644
+--- a/main.py
++++ b/main.py
+@@ -1,10 +1,22 @@
+-"""Order-status agent built with LangGraph, served over HTTP.
++"""Order-status agent built with LangGraph, served over HTTP, made durable on Diagrid.
+ 
+-POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
+-Needs OPENAI_API_KEY. Run: uv run main.py
++POST /run {"prompt": "What's the status of order 42?"} -> {"run_id": "...", "answer": "..."}
++GET  /run/<run_id> -> the run's status, and its answer once it has completed.
++
++Each graph node (every model call and every tool call) runs as a recorded step of a
++Dapr Workflow on Diagrid, so a run that was in flight when the process died resumes
++from its last completed step when the process starts again. If the process dies while
++a POST /run is open, that request is dropped but the run carries on: read it back with
++GET /run/<run_id>. The caller can choose the run id by passing "run_id".
++
++Needs OPENAI_API_KEY, plus DAPR_API_TOKEN, DAPR_GRPC_ENDPOINT and DAPR_HTTP_ENDPOINT
++for the Diagrid agent identity. Run: uv run main.py
+ """
+ 
++import json
+ import os
++import uuid
++from contextlib import asynccontextmanager
+ 
+ import uvicorn
+ from fastapi import FastAPI
+@@ -13,6 +25,9 @@ from langchain_core.tools import tool
+ from langchain_openai import ChatOpenAI
+ from langgraph.graph import START, MessagesState, StateGraph
+ from langgraph.prebuilt import ToolNode, tools_condition
++from dapr.ext.workflow import DaprWorkflowClient, WorkflowStatus
++from diagrid.agent.langgraph import DaprWorkflowGraphRunner
++from fastapi import HTTPException
+ from pydantic import BaseModel
+ 
+ MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+@@ -42,21 +57,63 @@ builder.add_edge("tools", "agent")
+ graph = builder.compile()
+ 
+ 
+-async def ask(prompt: str) -> str:
+-    result = await graph.ainvoke({"messages": [HumanMessage(prompt)]})
+-    return result["messages"][-1].content
++AGENT_NAME = os.getenv("AGENT_NAME", "order-agent")
++runner = DaprWorkflowGraphRunner(graph=graph, name=AGENT_NAME, instructions=SYSTEM)
++
++
++def final_answer(output: dict) -> str:
++    """Return the content of the last message in the graph's output."""
++    last = output["messages"][-1]
++    if isinstance(last, dict):
++        # Serialized LangChain message: {"lc": 1, "kwargs": {"content": ...}} or flat.
++        return last.get("kwargs", last).get("content", "")
++    return last.content
++
++
++async def ask(prompt: str, run_id: str) -> str:
++    async for event in runner.run_async(
++        {"messages": [HumanMessage(prompt)]}, workflow_id=run_id
++    ):
++        if event["type"] == "workflow_completed":
++            return final_answer(event["output"])
++        if event["type"] in ("workflow_failed", "workflow_error", "workflow_terminated"):
++            raise HTTPException(500, f"run {run_id}: {event}")
++    raise HTTPException(500, f"run {run_id} ended without completing")
++
++
++@asynccontextmanager
++async def lifespan(_: FastAPI):
++    # start() registers the workflow worker; runs in flight when the process
++    # died are picked up again from here.
++    runner.start()
++    yield
++    runner.shutdown()
+ 
+ 
+-app = FastAPI()
++app = FastAPI(lifespan=lifespan)
+ 
+ 
+ class RunRequest(BaseModel):
+     prompt: str
++    run_id: str | None = None
+ 
+ 
+ @app.post("/run")
+ async def run(req: RunRequest) -> dict:
+-    return {"answer": await ask(req.prompt)}
++    run_id = req.run_id or f"order-run-{uuid.uuid4().hex[:12]}"
++    return {"run_id": run_id, "answer": await ask(req.prompt, run_id)}
++
++
++@app.get("/run/{run_id}")
++def get_run(run_id: str) -> dict:
++    state = DaprWorkflowClient().get_workflow_state(run_id)
++    if state is None:
++        raise HTTPException(404, f"run {run_id} not found")
++    body = {"run_id": run_id, "status": state.runtime_status.name}
++    if state.runtime_status == WorkflowStatus.COMPLETED and state.serialized_output:
++        out = json.loads(state.serialized_output)
++        body["answer"] = final_answer(out.get("output", out))
++    return body
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/pyproject.toml b/pyproject.toml
+index d1d7f38..478e0ac 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -7,4 +7,5 @@ dependencies = [
+     "uvicorn",
+     "langgraph>=1.2",
+     "langchain-openai>=1.8",
++    "diagrid[langgraph]>=0.5.4",
+ ]

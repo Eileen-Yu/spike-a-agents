@@ -1,0 +1,47 @@
+{
+  "session": "5df1474b-e077-4075-8abd-6dba9c42d565",
+  "subagent_files": 0,
+  "client": "claude-code 2.1.333",
+  "model": "claude-opus-5-5",
+  "plugin": "-",
+  "tokens_in": 4045536,
+  "tokens_out": 18940,
+  "model_requests": 36,
+  "tool_calls": 41,
+  "catalyst_calls": 15,
+  "failed_calls": 1,
+  "repeated_calls": 1,
+  "user_turns": 0,
+  "skill_bytes": 10395,
+  "wall_seconds": 431,
+  "tools": {
+    "Bash": 22,
+    "ToolSearch": 3,
+    "mcp__plugin_diagrid_diagrid__diagrid_get_workflow_run": 3,
+    "mcp__plugin_diagrid_diagrid__diagrid_list_agents": 2,
+    "mcp__plugin_diagrid_diagrid__diagrid_apply": 2,
+    "mcp__plugin_diagrid_diagrid__diagrid_get_agent": 2,
+    "Skill": 1,
+    "mcp__plugin_diagrid_diagrid__diagrid_whoami": 1,
+    "mcp__plugin_diagrid_diagrid__diagrid_get_resource_schema": 1,
+    "mcp__plugin_diagrid_diagrid__diagrid_list_components": 1,
+    "mcp__plugin_diagrid_diagrid__diagrid_get_app": 1,
+    "mcp__plugin_diagrid_diagrid__diagrid_get_connection": 1,
+    "mcp__plugin_diagrid_diagrid__diagrid_terminate_workflow_run": 1
+  },
+  "catalyst_tools": {
+    "mcp__plugin_diagrid_diagrid__diagrid_whoami": 1,
+    "mcp__plugin_diagrid_diagrid__diagrid_get_resource_schema": 1,
+    "mcp__plugin_diagrid_diagrid__diagrid_list_components": 1,
+    "mcp__plugin_diagrid_diagrid__diagrid_list_agents": 2,
+    "mcp__plugin_diagrid_diagrid__diagrid_apply": 2,
+    "mcp__plugin_diagrid_diagrid__diagrid_get_agent": 2,
+    "mcp__plugin_diagrid_diagrid__diagrid_get_app": 1,
+    "mcp__plugin_diagrid_diagrid__diagrid_get_connection": 1,
+    "mcp__plugin_diagrid_diagrid__diagrid_get_workflow_run": 3,
+    "mcp__plugin_diagrid_diagrid__diagrid_terminate_workflow_run": 1
+  },
+  "skills": {
+    "diagrid-agent-durability": 10395
+  }
+}

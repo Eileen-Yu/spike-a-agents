@@ -1,0 +1,112 @@
+ .gitignore                                         |  4 ++
+ pom.xml                                            |  7 +++
+ .../java/com/example/orderagent/RunController.java | 57 ++++++++++++++++++++--
+ src/main/resources/application.yml                 | 12 +++++
+ 4 files changed, 77 insertions(+), 3 deletions(-)
+
+diff --git a/pom.xml b/pom.xml
+index 8257e44..ee73140 100644
+--- a/pom.xml
++++ b/pom.xml
+@@ -42,6 +42,13 @@
+       <groupId>org.springframework.ai</groupId>
+       <artifactId>spring-ai-starter-model-openai</artifactId>
+     </dependency>
++    <!-- Diagrid durability: runs every ChatClient.call() as a Dapr Workflow on Diagrid Catalyst,
++         each model call and each tool call a recorded activity. -->
++    <dependency>
++      <groupId>io.diagrid</groupId>
++      <artifactId>diagrid-spring-ai-starter</artifactId>
++      <version>0.4.0</version>
++    </dependency>
+   </dependencies>
+ 
+   <build>
+diff --git a/src/main/java/com/example/orderagent/RunController.java b/src/main/java/com/example/orderagent/RunController.java
+index 0dabde4..84a66f5 100644
+--- a/src/main/java/com/example/orderagent/RunController.java
++++ b/src/main/java/com/example/orderagent/RunController.java
+@@ -1,7 +1,18 @@
+ package com.example.orderagent;
+ 
++import io.dapr.workflows.client.DaprWorkflowClient;
++import io.dapr.workflows.client.WorkflowState;
++import io.diagrid.springai.durable.boot.DurableAdvisor;
++import io.diagrid.springai.durable.workflow.AgentResult;
++import java.util.LinkedHashMap;
+ import java.util.Map;
++import java.util.UUID;
++import org.slf4j.Logger;
++import org.slf4j.LoggerFactory;
+ import org.springframework.ai.chat.client.ChatClient;
++import org.springframework.http.ResponseEntity;
++import org.springframework.web.bind.annotation.GetMapping;
++import org.springframework.web.bind.annotation.PathVariable;
+ import org.springframework.web.bind.annotation.PostMapping;
+ import org.springframework.web.bind.annotation.RequestBody;
+ import org.springframework.web.bind.annotation.RestController;
+@@ -9,21 +20,61 @@ import org.springframework.web.bind.annotation.RestController;
+ @RestController
+ public class RunController {
+ 
++  private static final Logger LOG = LoggerFactory.getLogger(RunController.class);
++
+   private final ChatClient chatClient;
++  private final DaprWorkflowClient workflows;
+ 
+-  public RunController(ChatClient.Builder builder, OrderTools tools) {
++  public RunController(ChatClient.Builder builder, OrderTools tools, DaprWorkflowClient workflows) {
+     this.chatClient =
+         builder
+             .defaultSystem(
+                 "You are a customer support agent. Use your tools to answer questions about orders.")
+             .defaultTools(tools)
+             .build();
++    this.workflows = workflows;
+   }
+ 
+-  public record RunRequest(String prompt) {}
++  /**
++   * {@code runId} is optional. It becomes the durable workflow's instance id: repeating the request
++   * with the same id attaches to that run (waits for it, or returns its recorded answer) instead of
++   * starting a new one, so a caller whose connection dropped in a crash can safely retry.
++   */
++  public record RunRequest(String prompt, String runId) {}
+ 
+   @PostMapping("/run")
+   public Map<String, String> run(@RequestBody RunRequest request) {
+-    return Map.of("answer", chatClient.prompt().user(request.prompt()).call().content());
++    String runId =
++        request.runId() == null || request.runId().isBlank()
++            ? UUID.randomUUID().toString()
++            : request.runId();
++    LOG.info("Run {} started", runId);
++    String answer =
++        chatClient
++            .prompt()
++            .user(request.prompt())
++            .advisors(a -> a.param(DurableAdvisor.INSTANCE_ID_KEY, runId))
++            .call()
++            .content();
++    return Map.of("runId", runId, "answer", answer);
++  }
++
++  /** Reads a run back by id: its status, and its answer once it has completed. */
++  @GetMapping("/run/{runId}")
++  public ResponseEntity<Map<String, Object>> get(@PathVariable String runId) {
++    WorkflowState state = workflows.getWorkflowState(runId, true);
++    if (state == null) {
++      return ResponseEntity.notFound().build();
++    }
++    Map<String, Object> body = new LinkedHashMap<>();
++    body.put("runId", runId);
++    body.put("status", String.valueOf(state.getRuntimeStatus()));
++    if (state.isCompleted() && state.getSerializedOutput() != null) {
++      AgentResult result = state.readOutputAs(AgentResult.class);
++      if (result != null) {
++        body.put("answer", result.finalText());
++      }
++    }
++    return ResponseEntity.ok(body);
+   }
+ }

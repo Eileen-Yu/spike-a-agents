@@ -1,0 +1,113 @@
+ .gitignore     |    3 +
+ main.py        |   64 +-
+ pyproject.toml |    1 +
+ uv.lock        | 2809 +++++++++++++++++++++++++++++++++++++++++++++++++-------
+ 4 files changed, 2520 insertions(+), 357 deletions(-)
+
+diff --git a/main.py b/main.py
+index c88eafb..b04214e 100644
+--- a/main.py
++++ b/main.py
+@@ -4,10 +4,16 @@ POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
+ Needs OPENAI_API_KEY. Run: uv run main.py
+ """
+ 
++import asyncio
++import json
+ import os
++from contextlib import asynccontextmanager
++from uuid import UUID, uuid4
+ 
+ import uvicorn
+-from fastapi import FastAPI
++from dapr.ext.workflow import DaprWorkflowClient
++from diagrid.agent.langgraph import DaprWorkflowGraphRunner
++from fastapi import FastAPI, HTTPException
+ from langchain_core.messages import HumanMessage, SystemMessage
+ from langchain_core.tools import tool
+ from langchain_openai import ChatOpenAI
+@@ -40,23 +46,69 @@ builder.add_edge(START, "agent")
+ builder.add_conditional_edges("agent", tools_condition)
+ builder.add_edge("tools", "agent")
+ graph = builder.compile()
++runner = DaprWorkflowGraphRunner(graph, name="order-agent")
+ 
+ 
+-async def ask(prompt: str) -> str:
+-    result = await graph.ainvoke({"messages": [HumanMessage(prompt)]})
+-    return result["messages"][-1].content
++def answer_from_output(output: dict) -> str:
++    messages = output.get("messages")
++    if not messages:
++        raise RuntimeError("Completed workflow did not contain messages")
++    message = messages[-1]
++    if isinstance(message, dict):
++        return message["content"]
++    return message.content
+ 
+ 
+-app = FastAPI()
++@asynccontextmanager
++async def lifespan(app: FastAPI):
++    runner.start()
++    try:
++        yield
++    finally:
++        runner.shutdown()
++
++
++app = FastAPI(lifespan=lifespan)
+ 
+ 
+ class RunRequest(BaseModel):
+     prompt: str
++    run_id: UUID | None = None
+ 
+ 
+ @app.post("/run")
+ async def run(req: RunRequest) -> dict:
+-    return {"answer": await ask(req.prompt)}
++    run_id = str(req.run_id or uuid4())
++    async for event in runner.run_async(
++        {"messages": [HumanMessage(req.prompt)]},
++        workflow_id=run_id,
++        thread_id=run_id,
++    ):
++        if event["type"] == "workflow_completed":
++            return {"answer": answer_from_output(event["output"]), "run_id": run_id}
++        if event["type"] in ("workflow_failed", "workflow_error"):
++            raise RuntimeError(f"Workflow {run_id} failed: {event.get('error')}")
++    raise RuntimeError(f"Workflow {run_id} ended without a completion event")
++
++
++@app.get("/run/{run_id}")
++async def get_run(run_id: UUID) -> dict:
++    state = await asyncio.to_thread(
++        DaprWorkflowClient().get_workflow_state, str(run_id)
++    )
++    if state is None:
++        raise HTTPException(status_code=404, detail="Run not found")
++
++    status = state.runtime_status.name.lower()
++    result = {"run_id": str(run_id), "status": status}
++    if status == "completed" and state.serialized_output:
++        output = (
++            json.loads(state.serialized_output)
++            if isinstance(state.serialized_output, str)
++            else state.serialized_output
++        )
++        result["answer"] = answer_from_output(output["output"])
++    return result
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/pyproject.toml b/pyproject.toml
+index d1d7f38..c064c11 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -7,4 +7,5 @@ dependencies = [
+     "uvicorn",
+     "langgraph>=1.2",
+     "langchain-openai>=1.8",
++    "diagrid[langgraph]==0.5.4",
+ ]

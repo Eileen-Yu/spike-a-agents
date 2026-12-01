@@ -1,0 +1,53 @@
+ .gitignore |  4 ++++
+ main.py    | 24 +++++++++++++++++++++++-
+ 2 files changed, 27 insertions(+), 1 deletion(-)
+
+diff --git a/main.py b/main.py
+index 246f7b0..f4d2dc3 100644
+--- a/main.py
++++ b/main.py
+@@ -11,7 +11,11 @@ Needs OPENAI_API_KEY and `dapr init`. Run:
+ import os
+ 
+ from dapr_agents import DurableAgent, tool
+-from dapr_agents.agents.configs import AgentMemoryConfig, AgentStateConfig
++from dapr_agents.agents.configs import (
++    AgentMemoryConfig,
++    AgentRegistryConfig,
++    AgentStateConfig,
++)
+ from dapr_agents.llm import OpenAIChatClient
+ from dapr_agents.memory import ConversationDaprStateMemory
+ from dapr_agents.storage.daprstores.stateservice import StateStoreService
+@@ -26,6 +30,23 @@ def get_order_status(order_id: str) -> str:
+     return f"Order {order_id}: shipped, arriving Friday."
+ 
+ 
++def _registry() -> AgentRegistryConfig | None:
++    """On Diagrid, register in a team of our own.
++
++    The project's agent-registry is shared by every agent in the project, and
++    Dapr Agents turns every agent in its team into a tool. Left on the default
++    team, OrderAgent would pick up other teams' agents as extra tools. A team of
++    its own keeps its toolset to get_order_status. Locally (no DAPR_API_TOKEN)
++    there is no agent-registry component, so there is no registry.
++    """
++    if not os.getenv("DAPR_API_TOKEN"):
++        return None
++    return AgentRegistryConfig(
++        store=StateStoreService(store_name="agent-registry"),
++        team_name=os.getenv("AGENT_TEAM", "order-agent-dapr-agents"),
++    )
++
++
+ def main() -> None:
+     agent = DurableAgent(
+         name="OrderAgent",
+@@ -35,6 +56,7 @@ def main() -> None:
+         llm=OpenAIChatClient(model=MODEL),
+         memory=AgentMemoryConfig(store=ConversationDaprStateMemory(store_name="statestore")),
+         state=AgentStateConfig(store=StateStoreService(store_name="statestore")),
++        registry=_registry(),
+     )
+     runner = AgentRunner()
+     try:

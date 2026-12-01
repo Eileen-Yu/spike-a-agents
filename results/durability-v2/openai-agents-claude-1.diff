@@ -1,0 +1,113 @@
+ .gitignore     |    3 +
+ main.py        |   60 +-
+ pyproject.toml |    3 +-
+ uv.lock        | 2730 ++++++++++++++++++++++++++++++++++++++++++++++++++++----
+ 4 files changed, 2609 insertions(+), 187 deletions(-)
+
+diff --git a/main.py b/main.py
+index d3ce995..076de1f 100644
+--- a/main.py
++++ b/main.py
+@@ -1,16 +1,31 @@
+ """Order-status agent built with the OpenAI Agents SDK, served over HTTP.
+ 
+-POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
+-Needs OPENAI_API_KEY. Run: uv run main.py
++POST /run {"prompt": "What's the status of order 42?"} -> {"run_id": "...", "answer": "..."}
++GET  /run/{run_id}                                     -> the run's status and answer
++
++The agent runs as a durable Dapr Workflow on Diagrid: each model call and each tool
++call is a recorded step, so a run cut off by a crash resumes where it stopped when the
++process comes back.
++
++Needs OPENAI_API_KEY plus DAPR_API_TOKEN, DAPR_GRPC_ENDPOINT, DAPR_HTTP_ENDPOINT.
++Run: uv run main.py
+ """
+ 
++import json
++import logging
+ import os
++import uuid
++from contextlib import asynccontextmanager
+ 
+ import uvicorn
+-from agents import Agent, Runner, function_tool
+-from fastapi import FastAPI
++from agents import Agent, function_tool
++from dapr.ext.workflow import DaprWorkflowClient
++from diagrid.agent.openai_agents import DaprWorkflowAgentRunner
++from fastapi import FastAPI, HTTPException
+ from pydantic import BaseModel
+ 
++logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
++
+ MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+ 
+ 
+@@ -27,22 +42,49 @@ agent = Agent(
+     tools=[get_order_status],
+ )
+ 
++runner = DaprWorkflowAgentRunner(agent=agent, name="order-agent")
++
++
++async def ask(prompt: str, run_id: str) -> str:
++    async for event in runner.run_async(user_message=prompt, session_id=run_id, workflow_id=run_id):
++        if event["type"] == "workflow_completed":
++            return event["final_response"]
++        if event["type"] in ("workflow_failed", "workflow_error"):
++            raise HTTPException(status_code=500, detail={"run_id": run_id, "error": str(event)})
++    raise HTTPException(status_code=500, detail={"run_id": run_id, "error": "run ended without a result"})
++
+ 
+-async def ask(prompt: str) -> str:
+-    result = await Runner.run(agent, prompt)
+-    return result.final_output
++@asynccontextmanager
++async def lifespan(_: FastAPI):
++    runner.start()  # registers the worker; runs in flight when the process died resume here
++    yield
++    runner.shutdown()
+ 
+ 
+-app = FastAPI()
++app = FastAPI(lifespan=lifespan)
+ 
+ 
+ class RunRequest(BaseModel):
+     prompt: str
++    run_id: str | None = None
+ 
+ 
+ @app.post("/run")
+ async def run(req: RunRequest) -> dict:
+-    return {"answer": await ask(req.prompt)}
++    run_id = req.run_id or f"order-agent-{uuid.uuid4().hex[:12]}"
++    logging.info("run started: %s", run_id)
++    return {"run_id": run_id, "answer": await ask(req.prompt, run_id)}
++
++
++@app.get("/run/{run_id}")
++def get_run(run_id: str) -> dict:
++    state = DaprWorkflowClient().get_workflow_state(run_id, fetch_payloads=True)
++    if state is None:
++        raise HTTPException(status_code=404, detail="no such run")
++    answer = None
++    if state.serialized_output:
++        answer = json.loads(state.serialized_output).get("final_response")
++    return {"run_id": run_id, "status": state.runtime_status.name, "answer": answer}
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/pyproject.toml b/pyproject.toml
+index 565a839..2149bd5 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -5,5 +5,6 @@ requires-python = ">=3.11,<3.14"
+ dependencies = [
+     "fastapi",
+     "uvicorn",
+-    "openai-agents>=0.24",
++    "openai-agents>=0.20,<0.24",
++    "diagrid[openai-agents]>=0.5.4",
+ ]

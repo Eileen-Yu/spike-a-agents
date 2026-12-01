@@ -1,0 +1,376 @@
+ .gitignore |   1 +
+ go.mod     |  39 ++++++++-
+ go.sum     |  92 +++++++++++++++++++--
+ main.go    | 264 +++++++++++++++++++++++++++++++++++++++++++++++++++++--------
+ 4 files changed, 352 insertions(+), 44 deletions(-)
+
+diff --git a/go.mod b/go.mod
+index dbdfbcf..dbd0148 100644
+--- a/go.mod
++++ b/go.mod
+@@ -1,11 +1,42 @@
+ module example.com/order-agent-langchaingo
+ 
+-go 1.24.12
++go 1.26.4
+ 
+-require github.com/tmc/langchaingo v0.1.15
++require (
++	github.com/dapr/durabletask-go v0.12.2
++	github.com/dapr/go-sdk v1.15.0
++	github.com/diagridio/go-ai v0.2.0
++	github.com/diagridio/go-ai/adapters/langchaingo v0.1.1
++	github.com/google/uuid v1.6.0
++	github.com/tmc/langchaingo v0.1.15
++)
+ 
+ require (
+-	github.com/dlclark/regexp2 v1.10.0 // indirect
+-	github.com/google/uuid v1.6.0 // indirect
++	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
++	github.com/cespare/xxhash/v2 v2.3.0 // indirect
++	github.com/dapr/dapr v1.18.0 // indirect
++	github.com/dapr/kit v0.18.1 // indirect
++	github.com/dlclark/regexp2 v1.11.0 // indirect
++	github.com/go-jose/go-jose/v4 v4.1.4 // indirect
++	github.com/go-logr/logr v1.4.3 // indirect
++	github.com/go-logr/stdr v1.2.2 // indirect
++	github.com/google/jsonschema-go v0.4.3 // indirect
++	github.com/modelcontextprotocol/go-sdk v1.6.1 // indirect
+ 	github.com/pkoukk/tiktoken-go v0.1.6 // indirect
++	github.com/segmentio/asm v1.2.0 // indirect
++	github.com/segmentio/encoding v0.5.4 // indirect
++	github.com/spiffe/go-spiffe/v2 v2.6.0 // indirect
++	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
++	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
++	go.opentelemetry.io/otel v1.43.0 // indirect
++	go.opentelemetry.io/otel/metric v1.43.0 // indirect
++	go.opentelemetry.io/otel/trace v1.43.0 // indirect
++	golang.org/x/net v0.55.0 // indirect
++	golang.org/x/oauth2 v0.35.0 // indirect
++	golang.org/x/sys v0.45.0 // indirect
++	golang.org/x/text v0.37.0 // indirect
++	google.golang.org/genproto/googleapis/rpc v0.0.0-20260401024825-9d38bb4040a9 // indirect
++	google.golang.org/grpc v1.80.0 // indirect
++	google.golang.org/protobuf v1.36.11 // indirect
++	gopkg.in/yaml.v3 v3.0.1 // indirect
+ )
+diff --git a/main.go b/main.go
+index b72b218..5b6e270 100644
+--- a/main.go
++++ b/main.go
+@@ -1,7 +1,15 @@
+ // Command langchaingo serves an order-status agent built with LangChainGo.
+ //
+-// POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
+-// Needs OPENAI_API_KEY. Run: go run .
++// POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "...", "run_id": "..."}
++// GET  /runs/{id}                                          -> {"run_id": "...", "status": "...", "answer": "..."}
++//
++// The agent loop runs as a durable Dapr Workflow on Diagrid Catalyst through the
++// go-ai LangChainGo adapter: every model call and every round of tool calls is its
++// own checkpointed activity. If the process dies mid-run, the run resumes from the
++// last completed step when the process comes back, instead of starting over.
++//
++// Needs OPENAI_API_KEY plus DAPR_API_TOKEN, DAPR_GRPC_ENDPOINT and
++// DAPR_HTTP_ENDPOINT (from diagrid_get_connection). Run: go run .
+ package main
+ 
+ import (
+@@ -11,7 +19,15 @@ import (
+ 	"log"
+ 	"net/http"
+ 	"os"
++	"time"
+ 
++	"github.com/dapr/durabletask-go/workflow"
++	daprclient "github.com/dapr/go-sdk/client"
++	goai "github.com/diagridio/go-ai"
++	lcg "github.com/diagridio/go-ai/adapters/langchaingo"
++	"github.com/diagridio/go-ai/agent"
++	"github.com/diagridio/go-ai/durable"
++	"github.com/google/uuid"
+ 	"github.com/tmc/langchaingo/llms"
+ 	"github.com/tmc/langchaingo/llms/openai"
+ )
+@@ -38,66 +54,250 @@ func getOrderStatus(orderID string) string {
+ 	return fmt.Sprintf("Order %s: shipped, arriving Friday.", orderID)
+ }
+ 
+-func ask(ctx context.Context, llm llms.Model, prompt string) (string, error) {
+-	messages := []llms.MessageContent{
+-		llms.TextParts(llms.ChatMessageTypeSystem, system),
+-		llms.TextParts(llms.ChatMessageTypeHuman, prompt),
++// --- Durable loop ----------------------------------------------------------
++//
++// The conversation is checkpointed between steps as JSON, so it is kept in a
++// plain serializable form and converted to llms.MessageContent for each model call.
++
++type toolCall struct {
++	ID   string `json:"id"`
++	Name string `json:"name"`
++	Args string `json:"args"`
++}
++
++type message struct {
++	Role       llms.ChatMessageType `json:"role"`
++	Text       string               `json:"text,omitempty"`
++	ToolCalls  []toolCall           `json:"tool_calls,omitempty"`
++	ToolCallID string               `json:"tool_call_id,omitempty"`
++	ToolName   string               `json:"tool_name,omitempty"`
++}
++
++type loopState struct {
++	Messages []message `json:"messages"`
++	Turns    int       `json:"turns"`
++}
++
++func readState(s agent.State) (loopState, error) {
++	var ls loopState
++	err := s.Into(&ls)
++	return ls, err
++}
++
++func toLLM(msgs []message) []llms.MessageContent {
++	out := make([]llms.MessageContent, 0, len(msgs))
++	for _, m := range msgs {
++		switch {
++		case len(m.ToolCalls) > 0:
++			mc := llms.MessageContent{Role: m.Role}
++			for _, c := range m.ToolCalls {
++				mc.Parts = append(mc.Parts, llms.ToolCall{
++					ID: c.ID, Type: "function",
++					FunctionCall: &llms.FunctionCall{Name: c.Name, Arguments: c.Args},
++				})
++			}
++			out = append(out, mc)
++		case m.Role == llms.ChatMessageTypeTool:
++			out = append(out, llms.MessageContent{
++				Role:  m.Role,
++				Parts: []llms.ContentPart{llms.ToolCallResponse{ToolCallID: m.ToolCallID, Name: m.ToolName, Content: m.Text}},
++			})
++		default:
++			out = append(out, llms.TextParts(m.Role, m.Text))
++		}
+ 	}
+-	for range maxSteps {
+-		resp, err := llm.GenerateContent(ctx, messages, llms.WithTools(tools))
++	return out
++}
++
++// modelNode is one model call: one recorded workflow activity.
++func modelNode(llm llms.Model) agent.NodeFunc {
++	return func(ctx context.Context, s agent.State) (agent.State, error) {
++		ls, err := readState(s)
+ 		if err != nil {
+-			return "", fmt.Errorf("generate: %w", err)
++			return nil, err
++		}
++		log.Printf("[pid %d] step: model call (turn %d)", os.Getpid(), ls.Turns+1)
++		resp, err := llm.GenerateContent(ctx, toLLM(ls.Messages), llms.WithTools(tools))
++		if err != nil {
++			return nil, fmt.Errorf("generate: %w", err)
+ 		}
+ 		choice := resp.Choices[0]
+-		if len(choice.ToolCalls) == 0 {
+-			return choice.Content, nil
++		reply := message{Role: llms.ChatMessageTypeAI, Text: choice.Content}
++		if len(choice.ToolCalls) > 0 {
++			reply.Text = ""
++			for _, c := range choice.ToolCalls {
++				reply.ToolCalls = append(reply.ToolCalls, toolCall{ID: c.ID, Name: c.FunctionCall.Name, Args: c.FunctionCall.Arguments})
++			}
++		}
++		return agent.State{"messages": append(ls.Messages, reply), "turns": ls.Turns + 1}, nil
++	}
++}
++
++// toolsNode runs the tool calls the last model reply asked for: one recorded activity.
++func toolsNode(ctx context.Context, s agent.State) (agent.State, error) {
++	ls, err := readState(s)
++	if err != nil {
++		return nil, err
++	}
++	last := ls.Messages[len(ls.Messages)-1]
++	msgs := ls.Messages
++	for _, c := range last.ToolCalls {
++		var args struct {
++			OrderID string `json:"order_id"`
+ 		}
+-		assistant := llms.MessageContent{Role: llms.ChatMessageTypeAI}
+-		for _, call := range choice.ToolCalls {
+-			assistant.Parts = append(assistant.Parts, call)
++		if err := json.Unmarshal([]byte(c.Args), &args); err != nil {
++			return nil, fmt.Errorf("tool arguments: %w", err)
+ 		}
+-		messages = append(messages, assistant)
+-		for _, call := range choice.ToolCalls {
+-			var args struct {
+-				OrderID string `json:"order_id"`
+-			}
+-			if err := json.Unmarshal([]byte(call.FunctionCall.Arguments), &args); err != nil {
+-				return "", fmt.Errorf("tool arguments: %w", err)
++		log.Printf("[pid %d] step: tool call %s(order_id=%s)", os.Getpid(), c.Name, args.OrderID)
++		// Test scaffolding only: DEMO_TOOL_DELAY (e.g. "20s") widens the window in
++		// which a crash lands mid-run. Unset, the tool behaves exactly as before.
++		if d, err := time.ParseDuration(os.Getenv("DEMO_TOOL_DELAY")); err == nil && d > 0 {
++			select {
++			case <-time.After(d):
++			case <-ctx.Done():
++				return nil, ctx.Err()
+ 			}
+-			messages = append(messages, llms.MessageContent{
+-				Role: llms.ChatMessageTypeTool,
+-				Parts: []llms.ContentPart{llms.ToolCallResponse{
+-					ToolCallID: call.ID,
+-					Name:       call.FunctionCall.Name,
+-					Content:    getOrderStatus(args.OrderID),
+-				}},
+-			})
+ 		}
++		msgs = append(msgs, message{Role: llms.ChatMessageTypeTool, ToolCallID: c.ID, ToolName: c.Name, Text: getOrderStatus(args.OrderID)})
++	}
++	return agent.State{"messages": msgs}, nil
++}
++
++// afterModel routes to the tools when the model asked for them, else ends the run.
++// It is a pure function of state, so it is replay-safe.
++func afterModel(_ context.Context, s agent.State) (string, error) {
++	ls, err := readState(s)
++	if err != nil {
++		return "", err
++	}
++	if len(ls.Messages[len(ls.Messages)-1].ToolCalls) > 0 && ls.Turns < maxSteps {
++		return "tools", nil
+ 	}
+-	return "Stopped: too many steps.", nil
++	return "done", nil
+ }
+ 
++func answerOf(s agent.State) (string, error) {
++	ls, err := readState(s)
++	if err != nil {
++		return "", err
++	}
++	last := ls.Messages[len(ls.Messages)-1]
++	if len(last.ToolCalls) > 0 {
++		return "Stopped: too many steps.", nil
++	}
++	return last.Text, nil
++}
++
++func initialState(prompt string) agent.State {
++	st, _ := agent.ToState(loopState{Messages: []message{
++		{Role: llms.ChatMessageTypeSystem, Text: system},
++		{Role: llms.ChatMessageTypeHuman, Text: prompt},
++	}})
++	return st
++}
++
++// --- HTTP ------------------------------------------------------------------
++
+ func main() {
++	ctx := context.Background()
++	name := env("AGENT_NAME", "order-agent-langchaingo")
++
+ 	llm, err := openai.New(openai.WithModel(env("OPENAI_MODEL", "gpt-4o-mini")))
+ 	if err != nil {
+ 		log.Fatalf("openai: %v", err)
+ 	}
+ 
++	graph := agent.NewGraph(name).
++		AddNode("model", modelNode(llm)).
++		AddNode("tools", toolsNode).
++		SetEntry("model").
++		AddConditionalEdge("model", afterModel, map[string]string{"tools": "tools", "done": agent.END}).
++		AddEdge("tools", "model")
++
++	// go-ai v0.2.0 starts the workflow worker inside NewRunner before it puts the
++	// graph into the durable package's process-local registry. After a crash, the
++	// interrupted step is dispatched the moment the worker connects, so it can land
++	// first and fail with `graph "..." not registered on worker`. Registering the
++	// compiled graph up front closes that race. (Register only touches the
++	// package-level registry, so a zero DaprBackend is enough.)
++	cg, err := graph.Compile()
++	if err != nil {
++		log.Fatalf("compile graph: %v", err)
++	}
++	(&durable.DaprBackend{}).Register(cg)
++
++	// NewRunner registers the workflow worker. Runs that were in flight when the
++	// process died resume as soon as this worker connects.
++	runner, err := goai.NewRunner(ctx, goai.Config{
++		Graph:     graph,
++		Name:      name,
++		Framework: lcg.Framework,
++		MaxSteps:  2*maxSteps + 1,
++		Role:      "customer support agent",
++		Goal:      "Answer questions about orders",
++		Tools: []goai.ToolInfo{{
++			Name:        "get_order_status",
++			Description: "Look up the shipping status of an order by its id.",
++			Args:        `{"type":"object","properties":{"order_id":{"type":"string"}},"required":["order_id"]}`,
++		}},
++	})
++	if err != nil {
++		log.Fatalf("runner: %v", err)
++	}
++	defer runner.Close()
++	log.Printf("[pid %d] durable worker connected, workflow %q", os.Getpid(), runner.WorkflowName())
++
++	wf, err := daprclient.NewWorkflowClient()
++	if err != nil {
++		log.Fatalf("workflow client: %v", err)
++	}
++
+ 	http.HandleFunc("POST /run", func(w http.ResponseWriter, r *http.Request) {
+ 		var req struct {
+ 			Prompt string `json:"prompt"`
++			RunID  string `json:"run_id"`
+ 		}
+ 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+ 			http.Error(w, err.Error(), http.StatusBadRequest)
+ 			return
+ 		}
+-		answer, err := ask(r.Context(), llm, req.Prompt)
++		if req.RunID == "" {
++			req.RunID = uuid.NewString()
++		}
++		// The run id is returned up front so a caller whose request is cut off by a
++		// crash can read the run back from GET /runs/{id}.
++		w.Header().Set("X-Run-Id", req.RunID)
++		log.Printf("[pid %d] run %s started", os.Getpid(), req.RunID)
++		out, err := runner.Invoke(r.Context(), initialState(req.Prompt), goai.InvokeOptions{InstanceID: req.RunID})
++		if err != nil {
++			http.Error(w, err.Error(), http.StatusInternalServerError)
++			return
++		}
++		answer, err := answerOf(out)
+ 		if err != nil {
+ 			http.Error(w, err.Error(), http.StatusInternalServerError)
+ 			return
+ 		}
+ 		w.Header().Set("Content-Type", "application/json")
+-		_ = json.NewEncoder(w).Encode(map[string]string{"answer": answer})
++		_ = json.NewEncoder(w).Encode(map[string]string{"answer": answer, "run_id": req.RunID})
++	})
++
++	http.HandleFunc("GET /runs/{id}", func(w http.ResponseWriter, r *http.Request) {
++		id := r.PathValue("id")
++		meta, err := wf.FetchWorkflowMetadata(r.Context(), id, workflow.WithFetchPayloads(true))
++		if err != nil {
++			http.Error(w, err.Error(), http.StatusNotFound)
++			return
++		}
++		resp := map[string]string{"run_id": id, "status": meta.RuntimeStatus.String()}
++		if meta.RuntimeStatus == workflow.StatusCompleted && meta.Output != nil {
++			var out agent.State
++			if err := json.Unmarshal([]byte(meta.Output.GetValue()), &out); err == nil {
++				resp["answer"], _ = answerOf(out)
++			}
++		}
++		w.Header().Set("Content-Type", "application/json")
++		_ = json.NewEncoder(w).Encode(resp)
+ 	})
+ 
+ 	addr := ":" + env("PORT", "8000")

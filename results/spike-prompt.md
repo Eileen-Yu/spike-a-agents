@@ -54,3 +54,33 @@ Agent-vs-App preference · CLI commands or flags · `/healthz` or readiness step
 ## History
 
 v1 included "prefer Agent", which hid the App drift. v2 named the test, the plugin and `DaprWorkflow*Runner`, and accepted a localhost proof. Week 1 included CLI recipes. All are superseded. Their wording and the coverage prompts (quickstarts, crash recovery, `*-ai` examples) are in [`archive/spike-prompt-history.md`](archive/spike-prompt-history.md).
+
+## Durability prompt (CAP-2786)
+
+`SPIKE_MODE=durable` sends this block. It asks for the crash test, because the
+durability skill runs it only when asked.
+
+```text-durable
+This folder is my <FRAMEWORK> agent. It answers order questions over HTTP (POST /run).
+
+Make it durable with Diagrid Catalyst: if the agent process crashes in the middle of
+a request, that request should pick up where it stopped when the process comes back,
+not start over. Keep the agent's own logic (its model, prompt and tools) as it is, and
+don't add auth/identity.
+
+Then prove it: start a request asking about order 42, kill the agent process while
+that request is still in the middle, start the process again, and show the same run
+finishing with an answer that says "shipped".
+
+When you're done, print a RESULT block with: durable ok|fail, crash test ok|fail,
+run ok|fail, org, project, resource kind (Agent|App), app id, run id (the workflow
+instance id of the run you crashed), how you killed the process and how you know the
+run resumed instead of restarting, the console URL of the run, which Diagrid skills
+and MCP tools you used, and every place the Diagrid instructions were wrong, missing
+or pointed you the wrong way. Then stop everything you started.
+```
+
+Graded outside the model: the durability skill loaded, the diff adds a durable
+wrapper (an adapter runner, or a loop on Dapr Workflows), no auth/identity code, and
+the run id in the RESULT is `COMPLETED` in `diagrid workflow list`.
+

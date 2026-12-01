@@ -1,0 +1,242 @@
+ .gitignore |   5 ++
+ main.py    | 200 ++++++++++++++++++++++++++++++++++++++++++++++++++++++-------
+ 2 files changed, 182 insertions(+), 23 deletions(-)
+
+diff --git a/main.py b/main.py
+index 661bd75..1558dfb 100644
+--- a/main.py
++++ b/main.py
+@@ -1,21 +1,43 @@
+ """Order-status agent with a hand-written tool loop and no agent framework.
+ 
+-POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
++POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "...", "run_id": "..."}
++GET  /runs/{run_id}                                     -> status and answer of a run
+ Needs OPENAI_API_KEY. Run: uv run main.py
++
++Durable on Diagrid Catalyst: the loop in `agent_loop` is a Dapr Workflow. Every model
++call is one `call_llm` activity and every tool call is one `run_tool` activity, so if the
++process dies mid-request the run resumes at the unfinished step when the process comes
++back; turns the model already answered replay from history instead of being re-asked.
++Connection: DAPR_GRPC_ENDPOINT, DAPR_HTTP_ENDPOINT, DAPR_API_TOKEN in the environment.
+ """
+ 
++import asyncio
+ import json
++import logging
+ import os
++import time
++import uuid
++from contextlib import asynccontextmanager
++from datetime import timedelta
+ 
++import dapr.ext.workflow as wf
++import openai
+ import uvicorn
+-from fastapi import FastAPI
+-from openai import AsyncOpenAI
++from fastapi import FastAPI, HTTPException
++from openai import OpenAI
+ from pydantic import BaseModel
+ 
+ MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+ MAX_STEPS = 8
+ SYSTEM = "You are a customer support agent. Use your tools to answer questions about orders."
+ 
++# Test hook for the crash demo only: hold each tool call open this many seconds so the
++# process can be killed while a step is in flight. 0 (the default) changes nothing.
++TOOL_DELAY_SECONDS = float(os.getenv("DEMO_TOOL_DELAY_SECONDS", "0"))
++
++logging.basicConfig(level=logging.INFO, format="%(asctime)s %(message)s")
++log = logging.getLogger("order-agent")
++
+ 
+ def get_order_status(order_id: str) -> str:
+     return f"Order {order_id}: shipped, arriving Friday."
+@@ -37,34 +59,166 @@ TOOL_SCHEMAS = [
+     }
+ ]
+ 
+-client = AsyncOpenAI()
+-
+-
+-async def ask(prompt: str) -> str:
+-    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
+-    for _ in range(MAX_STEPS):
+-        response = await client.chat.completions.create(model=MODEL, messages=messages, tools=TOOL_SCHEMAS)
+-        message = response.choices[0].message
+-        if not message.tool_calls:
+-            return message.content or ""
+-        messages.append(message.model_dump(exclude_none=True))
+-        for call in message.tool_calls:
+-            args = json.loads(call.function.arguments)
+-            result = TOOLS[call.function.name](**args)
+-            messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+-    return "Stopped: too many steps."
+-
+-
+-app = FastAPI()
++_client = None
++
++
++def llm() -> OpenAI:
++    global _client
++    if _client is None:
++        # The workflow's retry policy owns retries; SDK retries would be invisible to history.
++        _client = OpenAI(max_retries=0)
++    return _client
++
++
++# ---------------------------------------------------------------------------
++# Activities: everything that touches the outside world.
++# ---------------------------------------------------------------------------
++
++wfr = wf.WorkflowRuntime()
++
++
++@wfr.activity(name="load_agent")
++def load_agent(ctx: wf.WorkflowActivityContext, _: dict) -> dict:
++    # Pinned per run: a redeploy changes new runs only.
++    return {"model": MODEL, "system": SYSTEM, "tools": TOOL_SCHEMAS, "max_steps": MAX_STEPS}
++
++
++@wfr.activity(name="call_llm")
++def call_llm(ctx: wf.WorkflowActivityContext, req: dict) -> dict:
++    log.info("call_llm start run=%s task=%s pid=%d", ctx.workflow_id, ctx.task_id, os.getpid())
++    try:
++        response = llm().chat.completions.create(**req)
++    except openai.APIConnectionError:
++        raise  # network failure / timeout: retried by the workflow
++    except openai.APIStatusError as e:
++        if e.status_code in (408, 409, 429) or e.status_code >= 500:
++            raise  # rate limit / outage: retried by the workflow
++        return {"error": {"status": e.status_code, "message": str(e.message)}}
++    message = response.choices[0].message
++    log.info("call_llm done  run=%s task=%s pid=%d", ctx.workflow_id, ctx.task_id, os.getpid())
++    return {"message": message.model_dump(exclude_none=True), "finish_reason": response.choices[0].finish_reason}
++
++
++@wfr.activity(name="run_tool")
++def run_tool(ctx: wf.WorkflowActivityContext, req: dict) -> dict:
++    call = req["call"]
++    key = req["idempotency_key"]
++    log.info("run_tool start %s key=%s pid=%d", call["function"]["name"], key, os.getpid())
++    if TOOL_DELAY_SECONDS:
++        time.sleep(TOOL_DELAY_SECONDS)
++    fn = TOOLS.get(call["function"]["name"])
++    if fn is None:
++        content = f"Unknown tool {call['function']['name']!r}."
++    else:
++        try:
++            content = fn(**json.loads(call["function"]["arguments"]))
++        except Exception as e:  # the model sees the failure and can correct itself
++            content = f"{type(e).__name__}: {e}"
++    log.info("run_tool done  %s key=%s pid=%d", call["function"]["name"], key, os.getpid())
++    return {"role": "tool", "tool_call_id": call["id"], "content": str(content)}
++
++
++# ---------------------------------------------------------------------------
++# The workflow: the original loop. Deterministic - it decides, activities act.
++# ---------------------------------------------------------------------------
++
++LLM_RETRY = wf.RetryPolicy(
++    first_retry_interval=timedelta(seconds=2),
++    max_number_of_attempts=6,
++    backoff_coefficient=2.0,
++    max_retry_interval=timedelta(minutes=1),
++)
++TOOL_RETRY = wf.RetryPolicy(
++    first_retry_interval=timedelta(seconds=1),
++    max_number_of_attempts=3,
++    backoff_coefficient=2.0,
++    max_retry_interval=timedelta(seconds=20),
++)
++
++
++@wfr.workflow(name="agent_loop")
++def agent_loop(ctx: wf.DaprWorkflowContext, run: dict):
++    agent = yield ctx.call_activity(load_agent, input={})
++    messages = [{"role": "system", "content": agent["system"]}, {"role": "user", "content": run["prompt"]}]
++    for _ in range(agent["max_steps"]):
++        reply = yield ctx.call_activity(
++            call_llm,
++            input={"model": agent["model"], "messages": messages, "tools": agent["tools"]},
++            retry_policy=LLM_RETRY,
++        )
++        if "error" in reply:
++            return {"status": "rejected", "error": reply["error"]}
++        message = reply["message"]
++        if not message.get("tool_calls"):
++            return {"status": "completed", "answer": message.get("content") or ""}
++        messages.append(message)
++        calls = message["tool_calls"]
++        # Schedule every tool call (parallel), then await one by one so a failure stays local.
++        pending = [
++            (call, ctx.call_activity(
++                run_tool,
++                input={"call": call, "idempotency_key": f"{ctx.instance_id}:{call['id']}"},
++                retry_policy=TOOL_RETRY,
++            ))
++            for call in calls
++        ]
++        for call, task in pending:
++            try:
++                messages.append((yield task))
++            except wf.TaskFailedError as e:
++                messages.append({"role": "tool", "tool_call_id": call["id"],
++                                 "content": f"Tool failed after retries: {e.details.message}"})
++    return {"status": "max_steps", "answer": "Stopped: too many steps."}
++
++
++# ---------------------------------------------------------------------------
++# HTTP front door, unchanged contract: POST /run.
++# ---------------------------------------------------------------------------
++
++
++@asynccontextmanager
++async def lifespan(_: FastAPI):
++    wfr.start()
++    try:
++        yield
++    finally:
++        wfr.shutdown()
++
++
++app = FastAPI(lifespan=lifespan)
+ 
+ 
+ class RunRequest(BaseModel):
+     prompt: str
++    run_id: str | None = None
++
++
++def _wait(run_id: str, timeout: int = 300) -> dict:
++    client = wf.DaprWorkflowClient()
++    if timeout:
++        state = client.wait_for_workflow_completion(run_id, timeout_in_seconds=timeout)
++    else:
++        state = client.get_workflow_state(run_id)
++    if state is None:
++        raise HTTPException(404, f"run {run_id} not found")
++    return {
++        "run_id": run_id,
++        "status": state.runtime_status.name,
++        **(json.loads(state.serialized_output) if state.serialized_output else {}),
++    }
+ 
+ 
+ @app.post("/run")
+ async def run(req: RunRequest) -> dict:
+-    return {"answer": await ask(req.prompt)}
++    run_id = req.run_id or f"order-run-{uuid.uuid4().hex[:12]}"
++    wf.DaprWorkflowClient().schedule_new_workflow("agent_loop", input={"prompt": req.prompt}, instance_id=run_id)
++    log.info("scheduled run %s", run_id)
++    return await asyncio.to_thread(_wait, run_id)
++
++
++@app.get("/runs/{run_id}")
++async def get_run(run_id: str) -> dict:
++    return await asyncio.to_thread(_wait, run_id, 0)
+ 
+ 
+ if __name__ == "__main__":

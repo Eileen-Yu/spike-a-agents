@@ -1,0 +1,120 @@
+ .gitignore     |    5 +
+ main.py        |   68 ++-
+ pyproject.toml |    1 +
+ uv.lock        | 1422 ++++++++++++++++++++++++++++++++++++++++++++++++++++----
+ 4 files changed, 1392 insertions(+), 104 deletions(-)
+
+diff --git a/main.py b/main.py
+index 2d99382..76d9624 100644
+--- a/main.py
++++ b/main.py
+@@ -1,17 +1,31 @@
+-"""Order-status agent built with CrewAI, served over HTTP.
++"""Order-status agent built with CrewAI, served over HTTP, made durable with Diagrid.
+ 
+-POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
+-Needs OPENAI_API_KEY. Run: uv run main.py
++POST /run {"prompt": "What's the status of order 42?"} -> {"run_id": "...", "answer": "..."}
++GET  /run/{run_id} -> the run's status and answer (use it after a crash dropped the request)
++
++Each model call and each tool call is a recorded Dapr Workflow step on Diagrid, so a run
++cut off by a crash resumes where it stopped when the process starts again.
++
++Needs OPENAI_API_KEY, plus DAPR_API_TOKEN, DAPR_GRPC_ENDPOINT and DAPR_HTTP_ENDPOINT for the
++Diagrid Agent's identity. Run: uv run --env-file .env main.py
+ """
+ 
++import json
++import logging
+ import os
++import uuid
++from contextlib import asynccontextmanager
+ 
+ import uvicorn
+-from crewai import Agent, Crew, Task
++from crewai import Agent, Task
+ from crewai.tools import tool
+-from fastapi import FastAPI
++from dapr.ext.workflow import DaprWorkflowClient
++from diagrid.agent.crewai import DaprWorkflowAgentRunner
++from fastapi import FastAPI, HTTPException
+ from pydantic import BaseModel
+ 
++logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
++
+ MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+ 
+ 
+@@ -35,24 +49,56 @@ answer_task = Task(
+     agent=support,
+ )
+ 
+-crew = Crew(agents=[support], tasks=[answer_task])
++# The runner turns the agent's loop into a workflow: one activity per model call and
++# one per tool call. start() registers the worker; it is also where runs that were in
++# flight when the process died are picked up again.
++runner = DaprWorkflowAgentRunner(agent=support, name="order-support")
++
++
++async def ask(prompt: str, run_id: str) -> str:
++    task = Task(
++        description=answer_task.description.format(question=prompt),
++        expected_output=answer_task.expected_output,
++        agent=support,
++    )
++    async for event in runner.run_async(task=task, session_id=run_id, workflow_id=run_id):
++        if event["type"] == "workflow_completed":
++            return event["final_response"]
++        if event["type"] in ("workflow_failed", "workflow_error"):
++            raise HTTPException(500, f"run {run_id} failed: {event.get('error')}")
++    raise HTTPException(500, f"run {run_id} ended without a result")
+ 
+ 
+-async def ask(prompt: str) -> str:
+-    result = await crew.kickoff_async(inputs={"question": prompt})
+-    return result.raw
++@asynccontextmanager
++async def lifespan(_app: FastAPI):
++    runner.start()
++    yield
++    runner.shutdown()
+ 
+ 
+-app = FastAPI()
++app = FastAPI(lifespan=lifespan)
+ 
+ 
+ class RunRequest(BaseModel):
+     prompt: str
++    run_id: str | None = None
+ 
+ 
+ @app.post("/run")
+ async def run(req: RunRequest) -> dict:
+-    return {"answer": await ask(req.prompt)}
++    run_id = req.run_id or f"order-run-{uuid.uuid4().hex[:12]}"
++    return {"run_id": run_id, "answer": await ask(req.prompt, run_id)}
++
++
++@app.get("/run/{run_id}")
++def get_run(run_id: str) -> dict:
++    state = DaprWorkflowClient().get_workflow_state(run_id, fetch_payloads=True)
++    if state is None:
++        raise HTTPException(404, f"no run {run_id}")
++    out = {"run_id": run_id, "status": state.runtime_status.name}
++    if state.serialized_output:
++        out["answer"] = json.loads(state.serialized_output).get("final_response")
++    return out
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/pyproject.toml b/pyproject.toml
+index 0eaaa14..d5ea907 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -6,4 +6,5 @@ dependencies = [
+     "fastapi",
+     "uvicorn",
+     "crewai>=1.15",
++    "diagrid[crewai]>=0.5.4",
+ ]

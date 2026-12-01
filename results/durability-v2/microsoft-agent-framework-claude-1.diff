@@ -1,0 +1,134 @@
+ .gitignore        |  5 ++++
+ OrderAgent.csproj |  1 +
+ Program.cs        | 89 ++++++++++++++++++++++++++++++++++++++++++++++---------
+ 3 files changed, 81 insertions(+), 14 deletions(-)
+
+diff --git a/OrderAgent.csproj b/OrderAgent.csproj
+index 8194b07..fa26e71 100644
+--- a/OrderAgent.csproj
++++ b/OrderAgent.csproj
+@@ -7,6 +7,7 @@
+   </PropertyGroup>
+ 
+   <ItemGroup>
++    <PackageReference Include="Diagrid.AI.Microsoft.AgentFramework" Version="1.2.1" />
+     <PackageReference Include="Microsoft.Agents.AI.OpenAI" Version="1.28.0" />
+   </ItemGroup>
+ 
+diff --git a/Program.cs b/Program.cs
+index 0dec5ec..db8f1f0 100644
+--- a/Program.cs
++++ b/Program.cs
+@@ -1,37 +1,98 @@
+-// Order-status agent built with Microsoft Agent Framework, served over HTTP.
++// Order-status agent built with Microsoft Agent Framework, served over HTTP and made
++// durable on Diagrid Catalyst with the Diagrid.AI.Microsoft.AgentFramework adapter.
+ //
+-// POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
+-// Needs OPENAI_API_KEY. Run: dotnet run
++// POST /run {"prompt": "What's the status of order 42?", "runId": "optional"}
++//   -> {"runId": "...", "answer": "..."}
++// GET  /run/{runId} -> the run's status, and its answer once it has completed.
++//
++// Each run is a Dapr workflow (AgentRunWorkflow): every model call and every tool call is
++// a recorded activity. If the process dies mid-run, the run resumes from its last
++// completed step when the process comes back.
++//
++// Needs OPENAI_API_KEY, plus DAPR_API_TOKEN, DAPR_GRPC_ENDPOINT and DAPR_HTTP_ENDPOINT
++// for the Catalyst connection. Run: dotnet run
+ 
+ using System.ComponentModel;
++using Dapr.Workflow;
++using Diagrid.AI.Microsoft.AgentFramework.Hosting;
++using Diagrid.AI.Microsoft.AgentFramework.Runtime;
+ using Microsoft.Agents.AI;
+ using Microsoft.Extensions.AI;
+ using OpenAI;
+ 
++const string AgentName = "OrderAgent";
++
+ var apiKey = Environment.GetEnvironmentVariable("OPENAI_API_KEY")
+     ?? throw new InvalidOperationException("OPENAI_API_KEY is not set");
+ var model = Environment.GetEnvironmentVariable("OPENAI_MODEL") ?? "gpt-4o-mini";
+ 
+-AIAgent agent = new OpenAIClient(apiKey)
+-    .GetChatClient(model)
+-    .AsIChatClient()
+-    .AsAIAgent(
+-        instructions: "You are a customer support agent. Use your tools to answer questions about orders.",
+-        tools: [AIFunctionFactory.Create(OrderTools.GetOrderStatus)]);
+-
+ var builder = WebApplication.CreateBuilder(args);
+ builder.WebHost.UseUrls($"http://0.0.0.0:{Environment.GetEnvironmentVariable("PORT") ?? "8000"}");
++
++// The agent itself is unchanged: same model, instructions and tool. The adapter runs its
++// loop as a workflow: one CallLlmActivity per model call, one ExecuteToolActivity per
++// tool call.
++//
++// UseProvidedChatClientAsIs keeps MAF from wrapping the chat client in its own
++// function-invoking pipeline. Without it (MAF 1.28), the adapter's unwrap stops at MAF's
++// outer approval decorators, so tools would run inside the model-call activity instead of
++// as their own recorded steps.
++builder.Services.AddDaprAgents()
++    .WithAgent(_ => new OpenAIClient(apiKey)
++        .GetChatClient(model)
++        .AsIChatClient()
++        .AsAIAgent(new ChatClientAgentOptions
++        {
++            Name = AgentName,
++            UseProvidedChatClientAsIs = true,
++            ChatOptions = new ChatOptions
++            {
++                Instructions = "You are a customer support agent. Use your tools to answer questions about orders.",
++                Tools = [AIFunctionFactory.Create(OrderTools.GetOrderStatus)],
++            },
++        }))
++    .WithCatalyst();
++
+ var app = builder.Build();
+ 
+-app.MapPost("/run", async (RunRequest request) =>
++app.MapPost("/run", async (RunRequest request, DaprWorkflowClient workflows, CancellationToken ct) =>
+ {
+-    var response = await agent.RunAsync(request.Prompt);
+-    return Results.Json(new { answer = response.Text });
++    var runId = string.IsNullOrWhiteSpace(request.RunId) ? Guid.NewGuid().ToString("N") : request.RunId;
++    await workflows.ScheduleNewWorkflowAsync(
++        nameof(AgentRunWorkflow), runId,
++        new DaprAgentInvocation(AgentName, request.Prompt, null, null), null, ct);
++    app.Logger.LogInformation("Started run {RunId}", runId);
++
++    var state = await workflows.WaitForWorkflowCompletionAsync(runId, true, ct);
++    return ToResult(runId, state);
++});
++
++app.MapGet("/run/{runId}", async (string runId, DaprWorkflowClient workflows, CancellationToken ct) =>
++{
++    var state = await workflows.GetWorkflowStateAsync(runId, true, ct);
++    return state is null ? Results.NotFound(new { runId }) : ToResult(runId, state);
+ });
+ 
+ app.Run();
+ 
+-record RunRequest(string Prompt);
++static IResult ToResult(string runId, WorkflowState state) => state.RuntimeStatus switch
++{
++    WorkflowRuntimeStatus.Completed => Results.Json(new
++    {
++        runId,
++        status = state.RuntimeStatus.ToString(),
++        answer = state.ReadOutputAs<AgentRunResult>()?.Response.Text,
++    }),
++    WorkflowRuntimeStatus.Failed or WorkflowRuntimeStatus.Terminated => Results.Json(new
++    {
++        runId,
++        status = state.RuntimeStatus.ToString(),
++        error = state.FailureDetails?.ErrorMessage,
++    }, statusCode: 500),
++    _ => Results.Json(new { runId, status = state.RuntimeStatus.ToString() }, statusCode: 202),
++};
++
++record RunRequest(string Prompt, string? RunId = null);
+ 
+ static class OrderTools
+ {

@@ -1,0 +1,123 @@
+ .gitignore        |    3 +
+ index.ts          |   79 ++-
+ package-lock.json | 1859 ++++++++++++++++++++++++++++++++++++++++++++++++++++-
+ package.json      |    1 +
+ 4 files changed, 1921 insertions(+), 21 deletions(-)
+
+diff --git a/index.ts b/index.ts
+index 12d7ab4..da7ec4b 100644
+--- a/index.ts
++++ b/index.ts
+@@ -1,12 +1,24 @@
+ /**
+- * Order-status agent built with Mastra, served over HTTP.
++ * Order-status agent built with Mastra, served over HTTP, made durable on Diagrid.
+  *
+- * POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
+- * Needs OPENAI_API_KEY. Run: npm install && npm start
++ * POST /run {"prompt": "What's the status of order 42?", "runId"?: "..."}
++ *   -> {"runId": "...", "answer": "..."}
++ * GET  /run/<runId> -> {"runId": "...", "status": "...", "answer"?: "..."}
++ *
++ * Each request is one Dapr Workflow run (via @diagrid/agent-mastra): every model
++ * call and every tool call is a recorded activity. If this process dies mid-run,
++ * restarting it reconnects the worker and Diagrid resumes the run from its last
++ * recorded step. The dropped HTTP request can be read back with GET /run/<runId>.
++ *
++ * Needs OPENAI_API_KEY, plus DAPR_API_TOKEN / DAPR_GRPC_ENDPOINT / DAPR_HTTP_ENDPOINT
++ * from Diagrid (diagrid_get_connection). Run: npm install && npm start
+  */
+ 
++import { randomUUID } from 'node:crypto';
+ import { createServer } from 'node:http';
+ 
++import { DaprWorkflowAgentRunner } from '@diagrid/agent-mastra';
++
+ import { Agent } from '@mastra/core/agent';
+ import { createTool } from '@mastra/core/tools';
+ import { z } from 'zod';
+@@ -27,21 +39,62 @@ const agent = new Agent({
+   tools: { getOrderStatus },
+ });
+ 
++const runner = new DaprWorkflowAgentRunner({ agent, name: 'order-agent', maxIterations: 10 });
++
++// Observability only: log each durable model call so a run's progress (and a
++// resume after a crash) is visible in this process's output.
++const realModelInvoker = runner.modelInvoker;
++runner.setModelInvoker(async (input) => {
++  console.log(`[pid ${process.pid}] model call starting (${input.messages.length} messages in context)`);
++  const out = await realModelInvoker(input);
++  console.log(`[pid ${process.pid}] model call finished`);
++  return out;
++});
++
++const json = (res: import('node:http').ServerResponse, code: number, body: unknown) =>
++  res.writeHead(code, { 'Content-Type': 'application/json' }).end(JSON.stringify(body));
++
+ const server = createServer(async (req, res) => {
+-  if (req.method !== 'POST' || req.url !== '/run') {
+-    res.writeHead(404).end();
+-    return;
+-  }
+   try {
+-    let body = '';
+-    for await (const chunk of req) body += chunk;
+-    const { prompt } = JSON.parse(body) as { prompt: string };
+-    const result = await agent.generate(prompt);
+-    res.writeHead(200, { 'Content-Type': 'application/json' }).end(JSON.stringify({ answer: result.text }));
++    if (req.method === 'POST' && req.url === '/run') {
++      let body = '';
++      for await (const chunk of req) body += chunk;
++      const { prompt, runId: requested } = JSON.parse(body) as { prompt: string; runId?: string };
++      const runId = requested ?? randomUUID();
++      await runner.schedule({ prompt, threadId: runId }, { workflowId: runId });
++      console.log(`[pid ${process.pid}] run ${runId} scheduled`);
++      const result = await runner.waitFor(runId);
++      json(res, 200, { runId, answer: result.text });
++      return;
++    }
++    const m = req.method === 'GET' ? /^\/run\/([^/]+)$/.exec(req.url ?? '') : null;
++    if (m) {
++      const runId = decodeURIComponent(m[1]!);
++      const state = await runner.getWorkflowStatus(runId, true);
++      if (!state) return json(res, 404, { runId, error: 'no such run' });
++      const status = String(state.runtimeStatus);
++      if (status === 'COMPLETED' || String(state.runtimeStatus) === '1') {
++        const result = await runner.waitFor(runId);
++        return json(res, 200, { runId, status: 'COMPLETED', answer: result.text });
++      }
++      return json(res, 200, { runId, status });
++    }
++    res.writeHead(404).end();
+   } catch (err) {
+     res.writeHead(500).end(String(err));
+   }
+ });
+ 
++await runner.start();
++
++// On SIGINT/SIGTERM: stop accepting requests, stop the workflow worker, exit.
++// Runs still in flight stay active on Diagrid and resume on the next start.
++for (const sig of ['SIGINT', 'SIGTERM'] as const) {
++  process.once(sig, () => {
++    server.close();
++    runner.shutdown().finally(() => process.exit(0));
++  });
++}
++
+ const port = Number(process.env['PORT'] ?? 8000);
+-server.listen(port, () => console.log(`listening on :${port}`));
++server.listen(port, () => console.log(`[pid ${process.pid}] listening on :${port}`));
+diff --git a/package.json b/package.json
+index 1683dc7..9868310 100644
+--- a/package.json
++++ b/package.json
+@@ -11,6 +11,7 @@
+     "typecheck": "tsc --noEmit"
+   },
+   "dependencies": {
++    "@diagrid/agent-mastra": "^0.2.0",
+     "@mastra/core": "^1.69.0",
+     "zod": "^4.0.0"
+   },

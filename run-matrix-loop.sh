@@ -30,15 +30,19 @@
 #                        SPIKE_STAGGER_SECS (30). Each cell only cleans up its own run dir.
 #   SPIKE_PUBLISH=0      don't regenerate SUMMARY/SCORECARD and commit+push after each cell
 #   SPIKE_COPILOT_VERSION  run this cached Copilot CLI version (--prefer-version); 1.0.117 crashes on macOS 14.1
+#   SPIKE_PLUGIN_DIR     Claude loads the plugin from this dir (a PR worktree) instead of the installed one
+#   SPIKE_SKILLS_DIR     skills copied into Codex/Copilot run dirs (default .agents/skills)
 #   SPIKE_EXTRA          per-cell attempt targets, e.g. "dapr-agents:claude:2,langgraph:claude:4"
 #   SPIKE_MAX_CELLS      stop after this many cells this invocation (e.g. 1 for a smoke run)
 #   SPIKE_CELL_TIMEOUT_SECS (1200), SPIKE_RESULT_GRACE_SECS (20)
 set -u
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-MODE="${SPIKE_MODE:-plain}"   # plain = Spike A samples; quickstart = official catalyst-quickstarts agents/*
+MODE="${SPIKE_MODE:-plain}"   # plain = Spike A samples; quickstart = official catalyst-quickstarts agents/*; durable = make the sample durable and crash-test it (CAP-2786)
 if [[ "$MODE" == quickstart ]]; then
   OUT="${SPIKE_OUT:-$HERE/results/coverage/quickstarts-v3}"
+elif [[ "$MODE" == durable ]]; then
+  OUT="${SPIKE_OUT:-$HERE/results/durability-v1}"
 else
   OUT="${SPIKE_OUT:-$HERE/results/plugin-quality-v3}"
 fi
@@ -115,6 +119,9 @@ IFS=',' read -r -a CLIENTS <<<"${SPIKE_CLIENTS:-$([[ "$MODE" == quickstart ]] &&
 IFS=',' read -r -a ONLY <<<"${SPIKE_ONLY:-}"
 
 LEDGER_HEADER=$'# slug\tclient\tattempt\tstatus\tkind\tvia\tcode\tviolation\tagent_id\tmcp_calls\ttokens_in\ttools\tlog\tfinished\twall_s\ttokens_out\tcredits'
+# durable mode adds: did the durability skill load, does the diff add a durable wrapper,
+# the model's crash-test claim, and what Diagrid itself shows for runs started in the cell
+[[ "$MODE" == durable ]] && LEDGER_HEADER+=$'\tskill\twrapper\tcrash_claim\twf_runs\twf_completed\trun_id\trun_status'
 [[ -f "$LEDGER" ]] || echo "$LEDGER_HEADER" >"$LEDGER"
 
 # ---------- matrix ----------
@@ -183,7 +190,7 @@ write_status() {
 # ---------- prompt ----------
 
 build_prompt() { # display_name slug
-  local fence='```text'; [[ "$MODE" == quickstart ]] && fence='```text-quickstart'
+  local fence='```text'; [[ "$MODE" == quickstart ]] && fence='```text-quickstart'; [[ "$MODE" == durable ]] && fence='```text-durable'
   awk -v f="$fence" '
     $0==f {inblock=1; next}
     /^```$/{if(inblock) exit}
@@ -288,6 +295,12 @@ CODE_GLOBS=(':(glob)**/*.py' ':(glob)**/pyproject.toml' ':(glob)**/requirements*
   ':(exclude,glob)**/obj/**' ':(exclude,glob)**/.venv/**' ':(exclude,glob)**/dist/**'
   ':(exclude,glob)**/build/**' ':(exclude,glob)**/__pycache__/**' ':(exclude,glob)**/.gradle/**')
 VIOLATION_RE='diagrid|WorkflowRunner|GraphRunner|DurableAgent|dapr[._-]ext[._-]workflow|Dapr\.Workflow|DaprWorkflow|workflow_runtime|WorkflowRuntime|oauth|identity|on_behalf|OnBehalf'
+# durable mode asks for the workflow runner, so only identity is off limits there
+# Match identity code, not the word: prose like "the Agent's identity" and Go's indirect
+# golang.org/x/oauth2 tripped the plain words on 2026-11-30.
+[[ "$MODE" == durable ]] && VIOLATION_RE='OAuthMiddleware|verified_user|diagrid\.identity|diagrid\[identity\]|identity\.(asgi|http)|Diagrid\.AI\.Identity|(Add|Use)DiagridIdentity|diagrid-ai-identity|spring-ai-identity|go-ai/identity|IdentityHttpClient|X-Diagrid-User-Token|on_behalf|OnBehalf'
+# What a durable wrapper looks like in the diff: an adapter runner, or a BYOA loop on Dapr Workflows
+WRAP_RE='DaprWorkflow[A-Za-z]*Runner|diagrid\[|"diagrid"|from diagrid|import diagrid|Diagrid\.AI|diagrid-spring-ai|io\.diagrid|go-ai/adapters|diagridio/go-ai|@diagrid/agent-|diagrid-goose|diagrid_goose|dapr[._-]ext[._-]workflow|Dapr\.Workflow|WorkflowRuntime|workflow_runtime|@dapr/dapr|dapr/go-sdk/workflow|durabletask'
 
 grade_diff() { # run_dir diff_out -> sets CODE_CHANGED, VIOLATION
   local run="$1" out="$2" added
@@ -303,6 +316,66 @@ grade_diff() { # run_dir diff_out -> sets CODE_CHANGED, VIOLATION
   fi
   VIOLATION=$(grep -oiE "$VIOLATION_RE" <<<"$added" | tr 'A-Z' 'a-z' | sort -u | paste -sd, -)
   VIOLATION="${VIOLATION:--}"
+}
+
+# Durable mode. Sets DUR_COLS (tab-prefixed ledger columns) and overrides $status.
+# The crash claim is the model's; the workflow counts and the run's status come from
+# Diagrid (`diagrid workflow list`), so a run the model calls resumed must exist and be
+# COMPLETED. More than one run in the cell is recorded, not failed: a model may do a
+# warm-up run before the crash test. Read the log for those.
+grade_durable() { # run_dir log result_part cell_t0 diff
+  local run="$1" log="$2" res="$3" t0="$4" diff="$5" skill wrapper crash run_id since wf
+  skill=no
+  if rg -q 'agent-durability' "$log" 2>/dev/null; then skill=yes; fi
+  if [[ -f "$OUT/${slug}-${client}-${attempt}-metrics.json" ]] && grep -q 'agent-durability' "$OUT/${slug}-${client}-${attempt}-metrics.json"; then skill=yes; fi
+  wrapper=no
+  if grep '^+' "$diff" 2>/dev/null | grep -v '^+++' | rg -q "$WRAP_RE"; then wrapper=yes
+  # Dapr Agents is durable already: its only agent is DurableAgent, so nothing is added
+  elif (cd "$run" && git grep -q 'DurableAgent' -- "${CODE_GLOBS[@]}" 2>/dev/null); then wrapper=already; fi
+  crash=$(rg -o -i -m1 'crash[ -]?test[`*]*[[:space:]]*[:=]?[[:space:]]*[`*]*[[:space:]]*(ok|fail)' <<<"$res" | grep -oiE '(ok|fail)$' | tr 'A-Z' 'a-z' || true)
+  crash="${crash:--}"
+  run_id=$(rg -o -i -m1 'run id[^a-z0-9]{0,20}[A-Za-z0-9][A-Za-z0-9_.:-]{5,}' <<<"$res" | grep -oE '[A-Za-z0-9][A-Za-z0-9_.:-]{5,}$' || true)
+  run_id="${run_id:--}"
+  since=$(date -u -r "$t0" +%Y-%m-%dT%H:%M:%SZ)
+  wf=$(diagrid workflow list -p "$PROJECT" --start-after "$since" -o json 2>/dev/null | python3 -c '
+import json, sys
+rid = sys.argv[1]
+try:
+    d = json.load(sys.stdin)
+except Exception:
+    print("0 0 -"); sys.exit()
+runs = []
+def walk(x):
+    if isinstance(x, dict):
+        st = x.get("runtimeStatus") or x.get("status") or x.get("executionStatus")
+        iid = x.get("instanceId") or x.get("instanceID") or x.get("workflowId") or x.get("id")
+        if isinstance(st, str) and isinstance(iid, str):
+            runs.append((iid, st.upper()))
+            return
+        for v in x.values(): walk(v)
+    elif isinstance(x, list):
+        for v in x: walk(v)
+walk(d)
+done = sum(1 for _, st in runs if "COMPLETED" in st)
+mine = next((st for iid, st in runs if iid == rid), "-")
+print(len(runs), done, mine)
+' "$run_id")
+  local wf_runs wf_done run_status
+  read -r wf_runs wf_done run_status <<<"${wf:-0 0 -}"
+  DUR_COLS=$'\t'"$skill"$'\t'"$wrapper"$'\t'"$crash"$'\t'"$wf_runs"$'\t'"$wf_done"$'\t'"$run_id"$'\t'"$run_status"
+  if [[ "$status" == fail-rules || "$status" == fail-noresult* ]]; then
+    return
+  elif [[ "$wrapper" == no ]]; then
+    status=fail-nowrapper
+  elif [[ "$crash" != ok ]]; then
+    status=fail-crash
+  elif [[ "$run_status" != *COMPLETED* ]]; then
+    status=fail-run-not-completed
+  elif [[ "$skill" == no ]]; then
+    status=ok-noskill
+  else
+    status=ok
+  fi
 }
 
 grade_via() { # log -> catalyst|localhost|unknown
@@ -410,9 +483,10 @@ run_one() {
   CUR_RUN="$run"
   echo "RUN=$run ($name × $client #$attempt)" | tee -a "$OUT/loop.log"
   cp "$HERE/.env" "$run/.env"   # untracked (sample .gitignore / not in commit); agent loads it like a user would
-  if [[ -d "$HERE/.agents/skills" ]]; then
+  local skills_src="${SPIKE_SKILLS_DIR:-$HERE/.agents/skills}"
+  if [[ -d "$skills_src" ]]; then
     mkdir -p "$run/.agents/skills"
-    rsync -a "$HERE/.agents/skills/" "$run/.agents/skills/"
+    rsync -a "$skills_src/" "$run/.agents/skills/"
   fi
   echo "$run" >"$OUT/${slug}-${client}-${attempt}.runpath"
 
@@ -429,20 +503,30 @@ run_one() {
     # claude.ai connectors in v2). The agent under test reads .env itself.
     unset ANTHROPIC_API_KEY
     case "$client" in
-      claude)  "$CLAUDE" -p --dangerously-skip-permissions --output-format text "$prompt" ;;
+      claude)
+        # SPIKE_PLUGIN_DIR: test an unreleased plugin build (e.g. a PR worktree) instead of the installed one
+        if [[ -n "${SPIKE_PLUGIN_DIR:-}" ]]; then
+          "$CLAUDE" -p --dangerously-skip-permissions --output-format text \
+            --plugin-dir "$SPIKE_PLUGIN_DIR" --settings '{"enabledPlugins":{"diagrid@diagrid":false}}' "$prompt"
+        else
+          "$CLAUDE" -p --dangerously-skip-permissions --output-format text "$prompt"
+        fi ;;
       codex)   "$CODEX" exec -s danger-full-access -m "${CODEX_MODEL:-gpt-5.4}" "$prompt" </dev/null ;;
       copilot) COPILOT_ALLOW_ALL=true "$COPILOT" ${SPIKE_COPILOT_VERSION:+--prefer-version "$SPIKE_COPILOT_VERSION"} -p "$prompt" --allow-all --disable-builtin-mcps </dev/null ;;
     esac
   ) >"$logfile" 2>&1 &
   local pid=$!
   CHILD_PID=$pid
+  local t_start; t_start=$(date +%s)
   while kill -0 "$pid" 2>/dev/null; do
     if result_has "$logfile"; then
       if [[ $seen -eq 0 ]]; then seen=$waited; echo "RESULT at ${waited}s" >>"$OUT/loop.log"
       elif (( waited - seen >= grace )); then echo "kick after RESULT" >>"$OUT/loop.log"; break; fi
     fi
     (( waited >= max_secs )) && { echo "timeout ${max_secs}s" | tee -a "$OUT/loop.log"; break; }
-    sleep "$poll"; waited=$((waited + poll))
+    # wall clock, not summed sleeps: a sleeping laptop pauses `sleep`, and a 20-min cap
+    # let two hung Codex cells run for 50 min on 2026-11-30
+    sleep "$poll"; waited=$(( $(date +%s) - t_start ))
   done
   kill -TERM -"$pid" 2>/dev/null; sleep 2; kill -KILL -"$pid" 2>/dev/null
   wait "$pid" 2>/dev/null; rc=$?
@@ -488,12 +572,14 @@ run_one() {
   [[ "$client" == claude ]] && claude_metrics "$run" "$slug" "$attempt"
   client_usage "$client" "$logfile"
   local wall_s=$(( $(date +%s) - cell_t0 ))
+  local DUR_COLS=""
+  [[ "$MODE" == durable ]] && grade_durable "$run" "$logfile" "$res_part" "$cell_t0" "$OUT/${slug}-${client}-${attempt}.diff"
 
   printf '%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\t%s\n' \
     "$slug" "$client" "$attempt" "$status" "$kind" "$via" "$CODE_CHANGED" "$VIOLATION" \
     "$agent_id" "$MCP_CALLS" "$TOKENS_IN" "$TOOLS" "$(basename "$logfile")" "$(date -Iseconds)" \
-    "$wall_s" "$TOKENS_OUT" "$CREDITS" >>"$LEDGER"
-  echo "=== $status $name × $client #$attempt (kind=$kind via=$via code=$CODE_CHANGED violation=$VIOLATION) ===" | tee -a "$OUT/loop.log"
+    "$wall_s" "$TOKENS_OUT" "$CREDITS" | { if [[ -n "$DUR_COLS" ]]; then sed "s/\$/$DUR_COLS/"; else cat; fi; } >>"$LEDGER"
+  echo "=== $status $name × $client #$attempt (kind=$kind via=$via code=$CODE_CHANGED violation=$VIOLATION${DUR_COLS:+ durable=${DUR_COLS//$'\t'/ }}) ===" | tee -a "$OUT/loop.log"
 
   if [[ "${SPIKE_DELETE_AGENTS:-0}" == "1" && "$PARALLEL" -le 1 ]]; then
     # serial: delete exactly what appeared during this cell (Agents, Apps, pub/sub topics)

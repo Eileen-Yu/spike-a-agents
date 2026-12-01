@@ -1,0 +1,125 @@
+ .gitignore     |    5 +
+ main.py        |   72 +-
+ pyproject.toml |    1 +
+ uv.lock        | 2806 +++++++++++++++++++++++++++++++++++++++++++++++++-------
+ 4 files changed, 2516 insertions(+), 368 deletions(-)
+
+diff --git a/main.py b/main.py
+index f9789e5..c843262 100644
+--- a/main.py
++++ b/main.py
+@@ -1,18 +1,33 @@
+-"""Order-status agent built with LangChain, served over HTTP.
++"""Order-status agent built with LangChain, served over HTTP, durable on Diagrid.
+ 
+-POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
+-Needs OPENAI_API_KEY. Run: uv run main.py
++POST /run {"prompt": "What's the status of order 42?"} -> {"run_id": "...", "answer": "..."}
++GET  /run/{run_id}                                     -> status and answer of a run
++
++Each model call and each tool call runs as a recorded Dapr Workflow activity
++(diagrid.agent.langchain), so a run cut off by a crash resumes from its last
++finished step when the process comes back.
++
++Needs OPENAI_API_KEY, plus DAPR_API_TOKEN / DAPR_GRPC_ENDPOINT / DAPR_HTTP_ENDPOINT
++for the Diagrid Agent's App ID. Run: uv run --env-file .env main.py
+ """
+ 
++import json
++import logging
+ import os
++import uuid
++from contextlib import asynccontextmanager
++from typing import Optional
+ 
+ import uvicorn
+-from fastapi import FastAPI
+-from langchain.agents import create_agent
++from dapr.ext.workflow import DaprWorkflowClient
++from diagrid.agent.langchain import DaprWorkflowAgentRunner
++from fastapi import FastAPI, HTTPException
+ from langchain_core.tools import tool
+ from langchain_openai import ChatOpenAI
+ from pydantic import BaseModel
+ 
++logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s")
++
+ MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+ SYSTEM = "You are a customer support agent. Use your tools to answer questions about orders."
+ 
+@@ -23,25 +38,58 @@ def get_order_status(order_id: str) -> str:
+     return f"Order {order_id}: shipped, arriving Friday."
+ 
+ 
+-agent = create_agent(model=ChatOpenAI(model=MODEL), tools=[get_order_status], system_prompt=SYSTEM)
++runner = DaprWorkflowAgentRunner(
++    model=ChatOpenAI(model=MODEL),
++    tools=[get_order_status],
++    system_prompt=SYSTEM,
++    name="order-agent",
++)
++
++if os.getenv("LOG_ACTIVITIES"):
++    # Log each activity as the worker picks it up ("Executing activity ...").
++    logging.getLogger("durabletask-worker").setLevel(logging.DEBUG)
+ 
+ 
+-async def ask(prompt: str) -> str:
+-    result = await agent.ainvoke({"messages": [{"role": "user", "content": prompt}]})
+-    return result["messages"][-1].content
++@asynccontextmanager
++async def lifespan(_: FastAPI):
++    # Registers the workflow worker; runs in flight when the process died resume here.
++    runner.start()
++    yield
++    runner.shutdown()
+ 
+ 
+-app = FastAPI()
++app = FastAPI(lifespan=lifespan)
+ 
+ 
+ class RunRequest(BaseModel):
+     prompt: str
++    run_id: Optional[str] = None
+ 
+ 
+ @app.post("/run")
+ async def run(req: RunRequest) -> dict:
+-    return {"answer": await ask(req.prompt)}
++    run_id = req.run_id or f"order-run-{uuid.uuid4().hex[:12]}"
++    async for event in runner.run_async(task=req.prompt, session_id=run_id, workflow_id=run_id):
++        if event["type"] == "workflow_completed":
++            return {"run_id": run_id, "answer": event.get("result")}
++        if event["type"] in ("workflow_failed", "workflow_error"):
++            raise HTTPException(status_code=500, detail={"run_id": run_id, "error": str(event.get("error"))})
++    raise HTTPException(status_code=500, detail={"run_id": run_id, "error": "run ended without a result"})
++
++
++@app.get("/run/{run_id}")
++def get_run(run_id: str) -> dict:
++    """Read a run back, e.g. after a crash dropped the original POST."""
++    state = DaprWorkflowClient().get_workflow_state(run_id)
++    if state is None:
++        raise HTTPException(status_code=404, detail="run not found")
++    out = json.loads(state.serialized_output) if state.serialized_output else None
++    return {
++        "run_id": run_id,
++        "status": state.runtime_status.name,
++        "answer": out.get("final_response") if isinstance(out, dict) else None,
++    }
+ 
+ 
+ if __name__ == "__main__":
+-    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
++    uvicorn.run(app, host="127.0.0.1", port=int(os.getenv("PORT", "8000")))
+diff --git a/pyproject.toml b/pyproject.toml
+index e98510f..109c25e 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -7,4 +7,5 @@ dependencies = [
+     "uvicorn",
+     "langchain>=1.5",
+     "langchain-openai>=1.8",
++    "diagrid[langchain]>=0.5.4",
+ ]

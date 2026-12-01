@@ -1,0 +1,129 @@
+ .gitignore     |    5 +
+ main.py        |   77 +-
+ pyproject.toml |    1 +
+ uv.lock        | 2880 ++++++++++++++++++++++++++++++++++++++++++++++++++++----
+ 4 files changed, 2772 insertions(+), 191 deletions(-)
+
+diff --git a/main.py b/main.py
+index 4fb559c..e936d24 100644
+--- a/main.py
++++ b/main.py
+@@ -1,17 +1,32 @@
+-"""Order-status agent built with smolagents, served over HTTP.
++"""Order-status agent built with smolagents, served over HTTP, made durable with Diagrid.
+ 
+-POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
+-Needs OPENAI_API_KEY. Run: uv run main.py
++POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "...", "run_id": "..."}
++GET  /runs/{run_id}                                     -> the run's status and answer
++
++Each request runs as a Dapr workflow on Diagrid: every model call and every tool call
++is a recorded activity. If the process dies mid-run, the run resumes where it stopped
++once the process starts again (runner.start() reconnects the worker).
++
++Needs OPENAI_API_KEY, plus DAPR_API_TOKEN, DAPR_GRPC_ENDPOINT and DAPR_HTTP_ENDPOINT
++from Diagrid. Run: uv run --env-file .env main.py
+ """
+ 
+-import asyncio
++import logging
+ import os
++import uuid
++from contextlib import asynccontextmanager
++from typing import Optional
+ 
+ import uvicorn
+-from fastapi import FastAPI
++from diagrid.agent.smolagents import DaprWorkflowAgentRunner
++from dapr.ext.workflow import DaprWorkflowClient
++from fastapi import FastAPI, HTTPException
+ from pydantic import BaseModel
+ from smolagents import OpenAIServerModel, ToolCallingAgent, tool
+ 
++logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
++log = logging.getLogger("order-agent")
++
+ MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+ 
+ 
+@@ -27,31 +42,57 @@ def get_order_status(order_id: str) -> str:
+ 
+ model = OpenAIServerModel(model_id=MODEL)
+ 
+-
+-def ask_sync(prompt: str) -> str:
+-    # An agent holds its run's memory, so each request gets its own.
+-    agent = ToolCallingAgent(
+-        model=model,
+-        tools=[get_order_status],
+-        instructions="You are a customer support agent. Use your tools to answer questions about orders.",
+-    )
+-    return str(agent.run(prompt))
++# The runner replays the agent's loop inside a workflow; each run's memory lives in the
++# workflow's own state, so one agent definition serves every request.
++agent = ToolCallingAgent(
++    model=model,
++    tools=[get_order_status],
++    instructions="You are a customer support agent. Use your tools to answer questions about orders.",
++)
++runner = DaprWorkflowAgentRunner(agent=agent, name="smolagents-order-agent")
+ 
+ 
+-async def ask(prompt: str) -> str:
+-    return await asyncio.to_thread(ask_sync, prompt)
++@asynccontextmanager
++async def lifespan(_app: FastAPI):
++    # Registers the workflow worker. Runs that were in flight when the process died
++    # are picked up again here.
++    runner.start()
++    try:
++        yield
++    finally:
++        runner.shutdown()
+ 
+ 
+-app = FastAPI()
++app = FastAPI(lifespan=lifespan)
+ 
+ 
+ class RunRequest(BaseModel):
+     prompt: str
++    run_id: Optional[str] = None
+ 
+ 
+ @app.post("/run")
+ async def run(req: RunRequest) -> dict:
+-    return {"answer": await ask(req.prompt)}
++    run_id = req.run_id or f"order-agent-{uuid.uuid4().hex[:12]}"
++    log.info("run started: %s", run_id)
++    async for event in runner.run_async(task=req.prompt, session_id=run_id, workflow_id=run_id):
++        if event["type"] == "workflow_completed":
++            return {"answer": str(event["result"]), "run_id": run_id}
++        if event["type"] in ("workflow_failed", "workflow_error"):
++            raise HTTPException(500, detail={"run_id": run_id, "error": event.get("error")})
++    raise HTTPException(500, detail={"run_id": run_id, "error": "run ended without a result"})
++
++
++@app.get("/runs/{run_id}")
++def get_run(run_id: str) -> dict:
++    state = DaprWorkflowClient().get_workflow_state(instance_id=run_id, fetch_payloads=True)
++    if state is None:
++        raise HTTPException(404, detail="run not found")
++    return {
++        "run_id": run_id,
++        "status": state.runtime_status.name,
++        "output": state.serialized_output,
++    }
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/pyproject.toml b/pyproject.toml
+index e2d16a5..b0e93e5 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -6,4 +6,5 @@ dependencies = [
+     "fastapi",
+     "uvicorn",
+     "smolagents[openai]>=1.26",
++    "diagrid[smolagents]>=0.5.4",
+ ]

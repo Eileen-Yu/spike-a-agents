@@ -1,0 +1,28 @@
+# slug	client	attempt	status	kind	via	code	violation	agent_id	mcp_calls	tokens_in	tools	log	finished	wall_s	tokens_out	credits	skill	wrapper	crash_claim	wf_runs	wf_completed	run_id	run_status
+langgraph	claude	1	ok	Agent	catalyst	changed	-	order-agent-lg	16	2977852	35	langgraph-claude-1.log	2026-11-30T16:27:57-08:00	329	14580	-	yes	yes	ok	2	2	order-42-crash-1796084798	COMPLETED
+langgraph	claude	2	ok	Agent	catalyst	changed	-	order-agent-durable	18	4328956	50	langgraph-claude-2.log	2026-11-30T16:35:12-08:00	430	17743	-	yes	yes	ok	2	2	order-run-crash-42	COMPLETED
+langgraph	claude	3	ok	Agent	catalyst	changed	-	order-agent-langgraph	13	3007244	38	langgraph-claude-3.log	2026-11-30T16:39:36-08:00	258	13944	-	yes	yes	ok	2	2	order-af5d17ee7e05	COMPLETED
+langchain	claude	1	ok	Agent	catalyst	changed	-	order-agent-lc-durable	12	2913416	36	langchain-claude-1.log	2026-11-30T16:43:37-08:00	235	15702	-	yes	yes	ok	2	2	order-run-crash-1796085724	COMPLETED
+crewai	claude	1	ok	Agent	catalyst	changed	-	crewai-orders-durable	11	2790905	32	crewai-claude-1.log	2026-11-30T16:47:56-08:00	253	14355	-	yes	yes	ok	3	3	order-42-crash-164636	COMPLETED
+adk	claude	1	ok	Agent	catalyst	changed	-	order-agent-adk	15	3446832	44	adk-claude-1.log	2026-11-30T16:56:38-08:00	516	17571	-	yes	yes	ok	4	4	order-42-crash-3	COMPLETED
+strands	claude	1	ok	Agent	catalyst	changed	-	order-agent-strands-1656	10	2135006	27	strands-claude-1.log	2026-11-30T17:00:03-08:00	199	10810	-	yes	yes	ok	1	1	order42-crash-1656	COMPLETED
+pydantic-ai	claude	1	ok	Agent	catalyst	changed	-	order-agent-pydantic-ai	13	3255147	39	pydantic-ai-claude-1.log	2026-11-30T17:04:33-08:00	264	16201	-	yes	yes	ok	2	2	order-agent-crash-170316	COMPLETED
+openai-agents	claude	1	ok	Agent	catalyst	changed	-	order-agent-oai	15	4263868	46	openai-agents-claude-1.log	2026-11-30T17:08:13-08:00	214	16584	-	yes	yes	ok	1	1	order42-crash-1796087215	COMPLETED
+claude-agents	claude	1	ok	Agent	catalyst	changed	-	order-agent-claude	9	2117495	29	claude-agents-claude-1.log	2026-11-30T17:11:57-08:00	219	12989	-	yes	yes	ok	2	2	order-42-crash-1796087437	COMPLETED
+smolagents	claude	1	ok	Agent	catalyst	changed	-	smolagents-order-agent	13	2694193	34	smolagents-claude-1.log	2026-11-30T17:15:37-08:00	214	13296	-	yes	yes	ok	2	2	crash-order42-171423	COMPLETED
+deepagents	claude	1	ok	Agent	catalyst	changed	-	order-agent-deepagents	17	3078046	39	deepagents-claude-1.log	2026-11-30T17:19:27-08:00	224	13946	-	yes	yes	ok	2	2	order-run-crash-42	COMPLETED
+holmesgpt	claude	1	ok	Agent	catalyst	changed	-	order-agent-holmesgpt	11	5511061	56	holmesgpt-claude-1.log	2026-11-30T17:28:19-08:00	526	25137	-	yes	yes	ok	2	2	order42-crash-1	COMPLETED
+dapr-agents	claude	1	ok	Agent	catalyst	changed	-	order-agent-dapr-agents	15	4045536	41	dapr-agents-claude-1.log	2026-11-30T17:35:48-08:00	445	18940	-	yes	already	ok	2	1	823888d6ace840c281181af5c5b61797	COMPLETED
+byoa	claude	1	ok	Agent	catalyst	changed	-	-	15	2989478	34	byoa-claude-1.log	2026-11-30T17:39:07-08:00	193	14340	-	yes	yes	ok	1	1	order-42-crash-1796089058	COMPLETED
+microsoft-agent-framework	claude	1	ok	Agent	catalyst	changed	-	order-agent-maf	19	5773009	51	microsoft-agent-framework-claude-1.log	2026-11-30T17:44:07-08:00	294	23419	-	yes	yes	ok	4	4	crash-order42-174255	COMPLETED
+spring-ai	claude	1	ok	Agent	catalyst	changed	-	-	16	3455592	37	spring-ai-claude-1.log	2026-11-30T17:48:18-08:00	245	16421	-	yes	yes	ok	1	1	order42-1796089613	COMPLETED
+langchaingo	claude	1	ok	Agent	catalyst	changed	-	order-agent-langchaingo	12	3008034	36	langchaingo-claude-1.log	2026-11-30T17:54:43-08:00	379	20040	-	yes	yes	ok	2	1	order42-crash-1796089981	COMPLETED
+eino	claude	1	ok	Agent	catalyst	changed	-	order-agent-eino	19	4892274	51	eino-claude-1.log	2026-11-30T18:03:09-08:00	500	24255	-	yes	yes	ok	4	2	order-42-crash-1796090524	COMPLETED
+mastra	claude	1	ok	Agent	catalyst	changed	-	order-agent-mastra	14	3568489	41	mastra-claude-1.log	2026-11-30T18:07:14-08:00	239	17331	-	yes	yes	ok	1	1	order42-crash-1796090732	COMPLETED
+goose	claude	1	ok	Agent	catalyst	changed	-	order-agent-goose	15	4324774	45	goose-claude-1.log	2026-11-30T18:45:24-08:00	2284	23039	-	yes	yes	ok	2	2	107d1234-def6-4237-9ea3-5bd227bdaf66	COMPLETED
+langgraph	codex	1	fail-noresult(rc=143)	-	catalyst	untouched	-	-	-	-	-	langgraph-codex-1.log	2026-11-30T19:35:54-08:00	3023	(in total)	-	yes	no	-	0	0	-	-
+byoa	codex	1	fail-noresult(rc=143)	-	catalyst	untouched	-	-	-	-	-	byoa-codex-1.log	2026-11-30T20:10:29-08:00	2070	(in total)	-	yes	no	-	0	0	-	-
+langgraph	copilot	1	fail-crash	Agent	catalyst	changed	-	order-agent	-	11100000	-	langgraph-copilot-1.log	2026-11-30T20:39:11-08:00	1717	61600	16.79	yes	yes	fail	2	2	1bc85e1d-1bd3-4747-8bee-abc538b443f2	COMPLETED
+byoa	copilot	1	ok	Agent	catalyst	changed	-	order-agent-byoa	-	4900000	-	byoa-copilot-1.log	2026-11-30T20:45:20-08:00	364	41700	8.35	yes	yes	ok	2	2	b233be5f-f0e8-48c3-90ce-1b2fb7c06df1	COMPLETED
+langgraph	codex	2	not-run(old-global-skills)	App	catalyst	changed	-	order-agent-langgraph-durable	-	186721	-	langgraph-codex-2.log	2026-12-01T11:58:44-08:00	582	(in total)	-	no	yes	ok	1	1	order-42-crash-20261201a	COMPLETED
+byoa	codex	2	not-run(old-global-skills)	App	catalyst	changed	-	order-agent-byoa-runner	-	166638	-	byoa-codex-2.log	2026-12-01T12:10:31-08:00	702	(in total)	-	no	yes	ok	0	0	order-42-crash-20261201-1207	-

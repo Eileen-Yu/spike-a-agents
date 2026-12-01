@@ -1,0 +1,377 @@
+ .gitignore |   2 +
+ go.mod     |  33 +++++++--
+ go.sum     | 110 ++++++++++++++++++++++-------
+ main.go    | 233 +++++++++++++++++++++++++++++++++++++++++++++++++++++++------
+ 4 files changed, 325 insertions(+), 53 deletions(-)
+
+diff --git a/go.mod b/go.mod
+index 7ee8df5..f4f84bd 100644
+--- a/go.mod
++++ b/go.mod
+@@ -1,10 +1,15 @@
+ module example.com/order-agent-eino
+ 
+-go 1.24.12
++go 1.26.4
+ 
+ require (
+ 	github.com/cloudwego/eino v0.9.23
+ 	github.com/cloudwego/eino-ext/components/model/openai v0.1.13
++	github.com/dapr/durabletask-go v0.12.2
++	github.com/dapr/go-sdk v1.15.0
++	github.com/diagridio/go-ai v0.2.0
++	github.com/diagridio/go-ai/adapters/eino v0.1.1
++	github.com/google/uuid v1.6.0
+ )
+ 
+ require (
+@@ -13,12 +18,18 @@ require (
+ 	github.com/bytedance/gopkg v0.1.3 // indirect
+ 	github.com/bytedance/sonic v1.15.0 // indirect
+ 	github.com/bytedance/sonic/loader v0.5.0 // indirect
++	github.com/cenkalti/backoff/v4 v4.3.0 // indirect
++	github.com/cespare/xxhash/v2 v2.3.0 // indirect
+ 	github.com/cloudwego/base64x v0.1.6 // indirect
+ 	github.com/cloudwego/eino-ext/libs/acl/openai v0.1.17 // indirect
++	github.com/dapr/dapr v1.18.0 // indirect
++	github.com/dapr/kit v0.18.1 // indirect
+ 	github.com/dustin/go-humanize v1.0.1 // indirect
+ 	github.com/eino-contrib/jsonschema v1.0.3 // indirect
+-	github.com/evanphx/json-patch v0.5.2 // indirect
+-	github.com/google/uuid v1.6.0 // indirect
++	github.com/evanphx/json-patch v5.7.0+incompatible // indirect
++	github.com/go-jose/go-jose/v4 v4.1.4 // indirect
++	github.com/go-logr/logr v1.4.3 // indirect
++	github.com/go-logr/stdr v1.2.2 // indirect
+ 	github.com/goph/emperror v0.17.2 // indirect
+ 	github.com/json-iterator/go v1.1.12 // indirect
+ 	github.com/klauspost/cpuid/v2 v2.2.9 // indirect
+@@ -29,13 +40,23 @@ require (
+ 	github.com/nikolalohinski/gonja v1.5.3 // indirect
+ 	github.com/pelletier/go-toml/v2 v2.0.9 // indirect
+ 	github.com/pkg/errors v0.9.1 // indirect
+-	github.com/sirupsen/logrus v1.9.3 // indirect
++	github.com/sirupsen/logrus v1.9.4 // indirect
+ 	github.com/slongfield/pyfmt v0.0.0-20220222012616-ea85ff4c361f // indirect
++	github.com/spiffe/go-spiffe/v2 v2.6.0 // indirect
+ 	github.com/twitchyliquid64/golang-asm v0.15.1 // indirect
+ 	github.com/wk8/go-ordered-map/v2 v2.1.8 // indirect
+ 	github.com/yargevad/filepathx v1.0.0 // indirect
++	go.opentelemetry.io/auto/sdk v1.2.1 // indirect
++	go.opentelemetry.io/otel v1.43.0 // indirect
++	go.opentelemetry.io/otel/metric v1.43.0 // indirect
++	go.opentelemetry.io/otel/trace v1.43.0 // indirect
+ 	golang.org/x/arch v0.11.0 // indirect
+-	golang.org/x/exp v0.0.0-20230713183714-613f0c0eb8a1 // indirect
+-	golang.org/x/sys v0.29.0 // indirect
++	golang.org/x/exp v0.0.0-20250408133849-7e4ce0ab07d0 // indirect
++	golang.org/x/net v0.55.0 // indirect
++	golang.org/x/sys v0.45.0 // indirect
++	golang.org/x/text v0.37.0 // indirect
++	google.golang.org/genproto/googleapis/rpc v0.0.0-20260401024825-9d38bb4040a9 // indirect
++	google.golang.org/grpc v1.80.0 // indirect
++	google.golang.org/protobuf v1.36.11 // indirect
+ 	gopkg.in/yaml.v3 v3.0.1 // indirect
+ )
+diff --git a/main.go b/main.go
+index 8ba8d6d..d6b06b3 100644
+--- a/main.go
++++ b/main.go
+@@ -1,26 +1,52 @@
+-// Command eino serves an order-status agent built with Eino's ReAct agent.
++// Command eino serves an order-status agent built with Eino, made durable on
++// Diagrid Catalyst with the go-ai runner.
+ //
+-// POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
+-// Needs OPENAI_API_KEY. Run: go run .
++// The agent is the same as before: one OpenAI chat model, the same system
++// prompt and the same get_order_status tool, looping model -> tools -> model
++// until the model answers (at most 8 steps, as the ReAct agent was configured).
++// The loop is expressed as a go-ai graph, so every model call and every tool
++// call is its own Dapr Workflow activity. If the process dies mid-run, the
++// workflow resumes from the last completed step when the process comes back.
++//
++// POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "...", "run_id": "..."}
++// GET /run/{id} waits for a run (e.g. one whose request was cut off by a crash)
++// and returns its answer. It only reads the run; it never schedules it again.
++//
++// Needs OPENAI_API_KEY plus DAPR_API_TOKEN, DAPR_GRPC_ENDPOINT and
++// DAPR_HTTP_ENDPOINT for the Diagrid App ID. Run: go run .
+ package main
+ 
+ import (
+ 	"context"
+ 	"encoding/json"
++	"errors"
+ 	"fmt"
+ 	"log"
+ 	"net/http"
+ 	"os"
+ 
+ 	"github.com/cloudwego/eino-ext/components/model/openai"
++	"github.com/cloudwego/eino/components/model"
+ 	"github.com/cloudwego/eino/components/tool"
+ 	"github.com/cloudwego/eino/components/tool/utils"
+ 	"github.com/cloudwego/eino/compose"
+-	"github.com/cloudwego/eino/flow/agent/react"
+ 	"github.com/cloudwego/eino/schema"
++	"github.com/dapr/durabletask-go/workflow"
++	daprclient "github.com/dapr/go-sdk/client"
++	goai "github.com/diagridio/go-ai"
++	einoadapter "github.com/diagridio/go-ai/adapters/eino"
++	"github.com/diagridio/go-ai/agent"
++	"github.com/diagridio/go-ai/durable"
++	"github.com/google/uuid"
+ )
+ 
+-const system = "You are a customer support agent. Use your tools to answer questions about orders."
++const (
++	agentName = "order-agent-eino"
++	system    = "You are a customer support agent. Use your tools to answer questions about orders."
++	maxStep   = 8
++
++	chMessages = "messages"
++)
+ 
+ type orderRequest struct {
+ 	OrderID string `json:"order_id" jsonschema:"description=The order id"`
+@@ -30,28 +56,151 @@ func getOrderStatus(_ context.Context, in orderRequest) (string, error) {
+ 	return fmt.Sprintf("Order %s: shipped, arriving Friday.", in.OrderID), nil
+ }
+ 
+-func newAgent(ctx context.Context) (*react.Agent, error) {
+-	model, err := openai.NewChatModel(ctx, &openai.ChatModelConfig{
++// newGraph builds the agent's model/tool loop as a durable graph. Each node
++// runs as one checkpointed activity; routing runs in the workflow and is a pure
++// function of the recorded state.
++func newGraph(ctx context.Context) (*agent.Graph, []goai.ToolInfo, error) {
++	chat, err := openai.NewChatModel(ctx, &openai.ChatModelConfig{
+ 		APIKey: os.Getenv("OPENAI_API_KEY"),
+ 		Model:  env("OPENAI_MODEL", "gpt-4o-mini"),
+ 	})
+ 	if err != nil {
+-		return nil, fmt.Errorf("openai chat model: %w", err)
++		return nil, nil, fmt.Errorf("openai chat model: %w", err)
+ 	}
+ 	orderTool, err := utils.InferTool("get_order_status", "Look up the shipping status of an order by its id.", getOrderStatus)
+ 	if err != nil {
+-		return nil, fmt.Errorf("tool: %w", err)
++		return nil, nil, fmt.Errorf("tool: %w", err)
+ 	}
+-	return react.NewAgent(ctx, &react.AgentConfig{
+-		ToolCallingModel: model,
+-		ToolsConfig:      compose.ToolsNodeConfig{Tools: []tool.BaseTool{orderTool}},
+-		MaxStep:          8,
+-	})
++	tools := []tool.BaseTool{orderTool}
++
++	infos := make([]*schema.ToolInfo, 0, len(tools))
++	meta := make([]goai.ToolInfo, 0, len(tools))
++	for _, t := range tools {
++		info, err := t.Info(ctx)
++		if err != nil {
++			return nil, nil, fmt.Errorf("tool info: %w", err)
++		}
++		infos = append(infos, info)
++		args, _ := json.Marshal(info.ParamsOneOf)
++		meta = append(meta, goai.ToolInfo{Name: info.Name, Description: info.Desc, Args: string(args)})
++	}
++	var toolModel model.ToolCallingChatModel
++	if toolModel, err = chat.WithTools(infos); err != nil {
++		return nil, nil, fmt.Errorf("bind tools: %w", err)
++	}
++	toolsNode, err := compose.NewToolNode(ctx, &compose.ToolsNodeConfig{Tools: tools})
++	if err != nil {
++		return nil, nil, fmt.Errorf("tools node: %w", err)
++	}
++
++	// model: one chat-model call over the conversation so far.
++	modelNode := func(ctx context.Context, s agent.State) (agent.State, error) {
++		msgs, err := messages(s)
++		if err != nil {
++			return nil, err
++		}
++		log.Printf("pid=%d step=model start (history=%d messages)", os.Getpid(), len(msgs))
++		reply, err := toolModel.Generate(ctx, msgs)
++		if err != nil {
++			return nil, fmt.Errorf("model generate: %w", err)
++		}
++		log.Printf("pid=%d step=model done (tool_calls=%d)", os.Getpid(), len(reply.ToolCalls))
++		return agent.State{chMessages: []any{reply}}, nil
++	}
++
++	// tools: run the tool calls the last model reply asked for, with Eino's own
++	// tools node.
++	toolNode := func(ctx context.Context, s agent.State) (agent.State, error) {
++		msgs, err := messages(s)
++		if err != nil {
++			return nil, err
++		}
++		last := msgs[len(msgs)-1]
++		log.Printf("pid=%d step=tools start (%d calls)", os.Getpid(), len(last.ToolCalls))
++		out, err := toolsNode.Invoke(ctx, last)
++		if err != nil {
++			return nil, fmt.Errorf("tools: %w", err)
++		}
++		update := make([]any, 0, len(out))
++		for _, m := range out {
++			update = append(update, m)
++		}
++		log.Printf("pid=%d step=tools done", os.Getpid())
++		return agent.State{chMessages: update}, nil
++	}
++
++	route := func(_ context.Context, s agent.State) (string, error) {
++		msgs, err := messages(s)
++		if err != nil {
++			return "", err
++		}
++		if len(msgs[len(msgs)-1].ToolCalls) > 0 {
++			return "tools", nil
++		}
++		return "end", nil
++	}
++
++	g := agent.NewGraph(agentName).
++		WithReducer(chMessages, agent.AppendReducer).
++		AddNode("model", modelNode).
++		AddNode("tools", toolNode).
++		SetEntry("model").
++		AddConditionalEdge("model", route, map[string]string{"tools": "tools", "end": agent.END}).
++		AddEdge("tools", "model")
++	return g, meta, nil
++}
++
++// messages decodes the conversation channel. State crosses the workflow as
++// JSON, so the channel holds generic values; round-trip them into Eino messages.
++func messages(s agent.State) ([]*schema.Message, error) {
++	b, err := json.Marshal(s[chMessages])
++	if err != nil {
++		return nil, err
++	}
++	var msgs []*schema.Message
++	if err := json.Unmarshal(b, &msgs); err != nil {
++		return nil, fmt.Errorf("decode messages: %w", err)
++	}
++	if len(msgs) == 0 {
++		return nil, errors.New("no messages in state")
++	}
++	return msgs, nil
+ }
+ 
+ func main() {
+ 	ctx := context.Background()
+-	agent, err := newAgent(ctx)
++	graph, toolMeta, err := newGraph(ctx)
++	if err != nil {
++		log.Fatal(err)
++	}
++	// go-ai v0.2.0 starts the workflow worker before it registers the graph, so
++	// an activity redelivered right after a restart (the run this process died
++	// in) fails with "graph not registered on worker". Register the compiled
++	// graph in go-ai's process-wide graph registry first, so a resumed run finds it.
++	compiled, err := graph.Compile()
++	if err != nil {
++		log.Fatal(err)
++	}
++	(&durable.DaprBackend{}).Register(compiled)
++
++	runner, err := goai.NewRunner(ctx, goai.Config{
++		Graph:     graph,
++		Name:      agentName,
++		Framework: einoadapter.Framework,
++		MaxSteps:  maxStep,
++		Role:      "Customer support agent",
++		Goal:      "Answer questions about orders",
++		Tools:     toolMeta,
++	})
++	if err != nil {
++		log.Fatal(err)
++	}
++	defer runner.Close()
++	log.Printf("pid=%d workflow worker started for %s (workflow %s)", os.Getpid(), agentName, runner.WorkflowName())
++
++	// A separate workflow client for reading runs back. Never schedule an
++	// existing instance id again: that replaces the run instead of resuming it.
++	wf, err := daprclient.NewWorkflowClient()
+ 	if err != nil {
+ 		log.Fatal(err)
+ 	}
+@@ -59,21 +208,55 @@ func main() {
+ 	http.HandleFunc("POST /run", func(w http.ResponseWriter, r *http.Request) {
+ 		var req struct {
+ 			Prompt string `json:"prompt"`
++			RunID  string `json:"run_id"`
+ 		}
+ 		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+ 			http.Error(w, err.Error(), http.StatusBadRequest)
+ 			return
+ 		}
+-		msg, err := agent.Generate(r.Context(), []*schema.Message{
++		if req.Prompt == "" {
++			http.Error(w, "prompt is required", http.StatusBadRequest)
++			return
++		}
++		runID := req.RunID
++		if runID == "" {
++			runID = "order-" + uuid.NewString()
++		} else if md, err := wf.FetchWorkflowMetadata(r.Context(), runID); err == nil && md != nil {
++			http.Error(w, fmt.Sprintf("run %s already exists; GET /run/%s for its answer", runID, runID), http.StatusConflict)
++			return
++		}
++		log.Printf("pid=%d run %s requested", os.Getpid(), runID)
++		input := agent.State{chMessages: []any{
+ 			schema.SystemMessage(system),
+ 			schema.UserMessage(req.Prompt),
+-		})
++		}}
++		out, err := runner.Invoke(r.Context(), input, goai.InvokeOptions{InstanceID: runID})
++		if err != nil {
++			http.Error(w, fmt.Sprintf("run %s: %v", runID, err), http.StatusInternalServerError)
++			return
++		}
++		writeAnswer(w, runID, out)
++	})
++
++	http.HandleFunc("GET /run/{id}", func(w http.ResponseWriter, r *http.Request) {
++		runID := r.PathValue("id")
++		md, err := wf.WaitForWorkflowCompletion(r.Context(), runID, workflow.WithFetchPayloads(true))
+ 		if err != nil {
+-			http.Error(w, err.Error(), http.StatusInternalServerError)
++			http.Error(w, fmt.Sprintf("run %s: %v", runID, err), http.StatusBadGateway)
++			return
++		}
++		if md.RuntimeStatus != workflow.StatusCompleted {
++			http.Error(w, fmt.Sprintf("run %s finished with status %s", runID, md.RuntimeStatus), http.StatusInternalServerError)
+ 			return
+ 		}
+-		w.Header().Set("Content-Type", "application/json")
+-		_ = json.NewEncoder(w).Encode(map[string]string{"answer": msg.Content})
++		var out agent.State
++		if o := md.Output; o != nil && o.GetValue() != "" {
++			if err := json.Unmarshal([]byte(o.GetValue()), &out); err != nil {
++				http.Error(w, err.Error(), http.StatusInternalServerError)
++				return
++			}
++		}
++		writeAnswer(w, runID, out)
+ 	})
+ 
+ 	addr := ":" + env("PORT", "8000")
+@@ -81,6 +264,16 @@ func main() {
+ 	log.Fatal(http.ListenAndServe(addr, nil))
+ }
+ 
++func writeAnswer(w http.ResponseWriter, runID string, out agent.State) {
++	msgs, err := messages(out)
++	if err != nil {
++		http.Error(w, err.Error(), http.StatusInternalServerError)
++		return
++	}
++	w.Header().Set("Content-Type", "application/json")
++	_ = json.NewEncoder(w).Encode(map[string]string{"answer": msgs[len(msgs)-1].Content, "run_id": runID})
++}
++
+ func env(key, def string) string {
+ 	if v := os.Getenv(key); v != "" {
+ 		return v

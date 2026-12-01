@@ -1,0 +1,390 @@
+ .runtime/order-agent-runs.jsonl  |  12 ++
+ .runtime/server.log              |   0
+ .runtime/server.pid              |   1 +
+ __pycache__/main.cpython-312.pyc | Bin 0 -> 14631 bytes
+ main.py                          | 347 ++++++++++++++++++++++++++++++++++++---
+ 5 files changed, 336 insertions(+), 24 deletions(-)
+
+diff --git a/main.py b/main.py
+index 661bd75..6208af9 100644
+--- a/main.py
++++ b/main.py
+@@ -1,20 +1,48 @@
+-"""Order-status agent with a hand-written tool loop and no agent framework.
++"""Order-status agent over HTTP, made durable with Dapr Workflows on Diagrid Catalyst.
+ 
+-POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
+-Needs OPENAI_API_KEY. Run: uv run main.py
++POST /run {"prompt": "What's the status of order 42?", "run_id": "optional-stable-id"}
++-> {"answer": "..."}
++
++For crash-safe client retries, send a stable `run_id`. If the process dies while a
++request is in flight, repeating the same POST with the same `run_id` reconnects to the
++same workflow run instead of starting over.
++
++Needs OPENAI_API_KEY plus the Diagrid connection environment values:
++DAPR_API_TOKEN, DAPR_GRPC_ENDPOINT and DAPR_HTTP_ENDPOINT.
+ """
+ 
++from __future__ import annotations
++
+ import json
+ import os
++import time
++import uuid
++import asyncio
++import re
++from contextlib import asynccontextmanager
++from pathlib import Path
++from typing import Any
+ 
++import dapr.ext.workflow as wf
+ import uvicorn
+-from fastapi import FastAPI
+-from openai import AsyncOpenAI
++from fastapi import FastAPI, HTTPException
++from openai import OpenAI
+ from pydantic import BaseModel
+ 
+ MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+ MAX_STEPS = 8
+ SYSTEM = "You are a customer support agent. Use your tools to answer questions about orders."
++ORDER_TOOL_DELAY_SECONDS = float(os.getenv("ORDER_TOOL_DELAY_SECONDS", "0"))
++ORDER_AGENT_FAKE_MODEL = os.getenv("ORDER_AGENT_FAKE_MODEL", "0") == "1"
++RUN_LOG_PATH = Path(os.getenv("RUN_LOG_PATH", ".runtime/order-agent-runs.jsonl"))
++WORKFLOW_NAME = "order_agent_run"
++
++wfr = wf.WorkflowRuntime()
++
++
++# ---------------------------------------------------------------------------
++# Agent logic kept as-is: same model, same prompt, same tool.
++# ---------------------------------------------------------------------------
+ 
+ 
+ def get_order_status(order_id: str) -> str:
+@@ -37,34 +65,305 @@ TOOL_SCHEMAS = [
+     }
+ ]
+ 
+-client = AsyncOpenAI()
++_openai_client: OpenAI | None = None
++_workflow_client: wf.DaprWorkflowClient | None = None
++
++
++class RunRequest(BaseModel):
++    prompt: str
++    run_id: str | None = None
+ 
+ 
+-async def ask(prompt: str) -> str:
+-    messages = [{"role": "system", "content": SYSTEM}, {"role": "user", "content": prompt}]
+-    for _ in range(MAX_STEPS):
+-        response = await client.chat.completions.create(model=MODEL, messages=messages, tools=TOOL_SCHEMAS)
+-        message = response.choices[0].message
+-        if not message.tool_calls:
+-            return message.content or ""
+-        messages.append(message.model_dump(exclude_none=True))
+-        for call in message.tool_calls:
+-            args = json.loads(call.function.arguments)
+-            result = TOOLS[call.function.name](**args)
+-            messages.append({"role": "tool", "tool_call_id": call.id, "content": result})
+-    return "Stopped: too many steps."
++class WorkflowFailedError(RuntimeError):
++    pass
+ 
+ 
+-app = FastAPI()
++class ConflictingRunError(RuntimeError):
++    pass
+ 
+ 
+-class RunRequest(BaseModel):
+-    prompt: str
++# ---------------------------------------------------------------------------
++# Helpers.
++# ---------------------------------------------------------------------------
++
++
++def openai_client() -> OpenAI:
++    global _openai_client
++    if _openai_client is None:
++        _openai_client = OpenAI(max_retries=0)
++    return _openai_client
++
++
++def fake_model_response(messages: list[dict[str, Any]]) -> dict[str, Any]:
++    last_tool = next((message for message in reversed(messages) if message.get("role") == "tool"), None)
++    if last_tool is not None:
++        tool_text = last_tool.get("content", "")
++        return {
++            "role": "assistant",
++            "content": f"The status is {tool_text}",
++        }
++
++    user_text = next(
++        (message.get("content", "") for message in reversed(messages) if message.get("role") == "user"),
++        "",
++    )
++    match = re.search(r"order\s+(\d+)", user_text, re.IGNORECASE)
++    if match:
++        return {
++            "role": "assistant",
++            "tool_calls": [
++                {
++                    "id": "call_get_order_status",
++                    "type": "function",
++                    "function": {
++                        "name": "get_order_status",
++                        "arguments": json.dumps({"order_id": match.group(1)}),
++                    },
++                }
++            ],
++        }
++    return {"role": "assistant", "content": "I need an order id to help with that."}
++
++
++
++def workflow_client() -> wf.DaprWorkflowClient:
++    global _workflow_client
++    if _workflow_client is None:
++        _workflow_client = wf.DaprWorkflowClient()
++    return _workflow_client
++
++
++
++def log_event(event: str, **fields: Any) -> None:
++    payload = {
++        "ts": time.time(),
++        "event": event,
++        "pid": os.getpid(),
++        **fields,
++    }
++    line = json.dumps(payload, sort_keys=True)
++    print(line, flush=True)
++    RUN_LOG_PATH.parent.mkdir(parents=True, exist_ok=True)
++    with RUN_LOG_PATH.open("a", encoding="utf-8") as handle:
++        handle.write(line + "\n")
++
++
++
++def build_console_url(run_id: str) -> str:
++    project = os.getenv("DIAGRID_PROJECT", "default")
++    app_id = os.getenv("DIAGRID_APP_ID", "unknown-app")
++    return f"https://catalyst.diagrid.io/workflows/{app_id}/{run_id}?project={project}"
++
++
++
++def parse_json(value: str | None) -> Any:
++    if not value:
++        return None
++    return json.loads(value)
++
++
++
++def ensure_workflow_started(run_id: str, prompt: str) -> str:
++    client = workflow_client()
++    state = client.get_workflow_state(run_id, fetch_payloads=True)
++    if state is None:
++        client.schedule_new_workflow(
++            WORKFLOW_NAME,
++            input={"prompt": prompt},
++            instance_id=run_id,
++        )
++        log_event("workflow_scheduled", run_id=run_id, console_url=build_console_url(run_id))
++        return run_id
++
++    existing_input = parse_json(state.serialized_input) or {}
++    existing_prompt = existing_input.get("prompt")
++    if existing_prompt and existing_prompt != prompt:
++        raise ConflictingRunError(f"run_id {run_id!r} already belongs to a different prompt")
++
++    log_event(
++        "workflow_reused",
++        run_id=run_id,
++        runtime_status=state.runtime_status.name,
++        console_url=build_console_url(run_id),
++    )
++    return run_id
++
++
++
++def wait_for_answer(run_id: str) -> dict[str, Any]:
++    state = workflow_client().wait_for_workflow_completion(
++        run_id,
++        fetch_payloads=True,
++        timeout_in_seconds=0,
++    )
++    if state is None:
++        raise WorkflowFailedError(f"workflow {run_id} disappeared before it completed")
++    if state.runtime_status != wf.WorkflowStatus.COMPLETED:
++        details = getattr(state, "failure_details", None)
++        detail_message = details.message if details else state.runtime_status.name
++        raise WorkflowFailedError(f"workflow {run_id} ended as {state.runtime_status.name}: {detail_message}")
++
++    output = parse_json(state.serialized_output) or {}
++    if not isinstance(output, dict) or "answer" not in output:
++        raise WorkflowFailedError(f"workflow {run_id} completed without an answer payload")
++    return output
++
++
++# ---------------------------------------------------------------------------
++# Workflow activities: every external interaction is a durable step.
++# ---------------------------------------------------------------------------
++
++
++@wfr.activity(name="load_agent")
++def load_agent(ctx: wf.WorkflowActivityContext, _: str) -> dict[str, Any]:
++    return {
++        "model": MODEL,
++        "max_steps": MAX_STEPS,
++        "system": SYSTEM,
++        "tools": TOOL_SCHEMAS,
++    }
++
++
++@wfr.activity(name="call_llm")
++def call_llm(ctx: wf.WorkflowActivityContext, req: dict[str, Any]) -> dict[str, Any]:
++    log_event("llm_call_start", run_id=req["run_id"], step=req["step"])
++    if ORDER_AGENT_FAKE_MODEL:
++        message = fake_model_response(req["messages"])
++        log_event(
++            "llm_call_finish",
++            run_id=req["run_id"],
++            step=req["step"],
++            has_tool_calls=bool(message.get("tool_calls")),
++            fake_model=True,
++        )
++        return message
++
++    response = openai_client().chat.completions.create(
++        model=req["model"],
++        messages=req["messages"],
++        tools=req["tools"],
++    )
++    message = response.choices[0].message.model_dump(exclude_none=True)
++    log_event(
++        "llm_call_finish",
++        run_id=req["run_id"],
++        step=req["step"],
++        has_tool_calls=bool(message.get("tool_calls")),
++    )
++    return message
++
++
++@wfr.activity(name="run_tool")
++def run_tool(ctx: wf.WorkflowActivityContext, req: dict[str, Any]) -> dict[str, Any]:
++    call = req["call"]
++    tool_name = call["function"]["name"]
++    tool_args = json.loads(call["function"]["arguments"])
++    tool_call_id = call["id"]
++    idempotency_key = f"{req['run_id']}:{tool_call_id}"
++
++    log_event(
++        "tool_call_start",
++        run_id=req["run_id"],
++        step=req["step"],
++        tool_name=tool_name,
++        tool_call_id=tool_call_id,
++        idempotency_key=idempotency_key,
++    )
++    if ORDER_TOOL_DELAY_SECONDS > 0:
++        time.sleep(ORDER_TOOL_DELAY_SECONDS)
++    result = TOOLS[tool_name](**tool_args)
++    log_event(
++        "tool_call_finish",
++        run_id=req["run_id"],
++        step=req["step"],
++        tool_name=tool_name,
++        tool_call_id=tool_call_id,
++        idempotency_key=idempotency_key,
++        result=result,
++    )
++    return {"content": result}
++
++
++# ---------------------------------------------------------------------------
++# The durable loop: the workflow itself.
++# ---------------------------------------------------------------------------
++
++
++@wfr.workflow(name=WORKFLOW_NAME)
++def order_agent_run(ctx: wf.DaprWorkflowContext, workflow_input: dict[str, Any]):
++    config = yield ctx.call_activity("load_agent", input="order-agent-byoa")
++    prompt = workflow_input["prompt"]
++    messages: list[dict[str, Any]] = [
++        {"role": "system", "content": config["system"]},
++        {"role": "user", "content": prompt},
++    ]
++
++    for step in range(config["max_steps"]):
++        message = yield ctx.call_activity(
++            "call_llm",
++            input={
++                "run_id": ctx.instance_id,
++                "step": step,
++                "model": config["model"],
++                "messages": messages,
++                "tools": config["tools"],
++            },
++        )
++        if not message.get("tool_calls"):
++            return {"answer": message.get("content") or ""}
++
++        messages.append(message)
++        for call in message["tool_calls"]:
++            tool_result = yield ctx.call_activity(
++                "run_tool",
++                input={
++                    "run_id": ctx.instance_id,
++                    "step": step,
++                    "call": call,
++                },
++            )
++            messages.append(
++                {
++                    "role": "tool",
++                    "tool_call_id": call["id"],
++                    "content": tool_result["content"],
++                }
++            )
++
++    return {"answer": "Stopped: too many steps."}
++
++
++# ---------------------------------------------------------------------------
++# HTTP API.
++# ---------------------------------------------------------------------------
++
++
++@asynccontextmanager
++async def lifespan(_: FastAPI):
++    wfr.start()
++    ready = wfr.wait_for_worker_ready(timeout=30.0)
++    log_event("worker_started", ready=ready)
++    try:
++        yield
++    finally:
++        log_event("worker_stopping")
++        wfr.shutdown()
++
++
++app = FastAPI(lifespan=lifespan)
+ 
+ 
+ @app.post("/run")
+-async def run(req: RunRequest) -> dict:
+-    return {"answer": await ask(req.prompt)}
++async def run(req: RunRequest) -> dict[str, str]:
++    run_id = req.run_id or str(uuid.uuid4())
++    try:
++        await asyncio.to_thread(ensure_workflow_started, run_id, req.prompt)
++        result = await asyncio.to_thread(wait_for_answer, run_id)
++    except ConflictingRunError as exc:
++        raise HTTPException(status_code=409, detail=str(exc)) from exc
++    except WorkflowFailedError as exc:
++        raise HTTPException(status_code=500, detail=str(exc)) from exc
++    return {"answer": result["answer"]}
+ 
+ 
+ if __name__ == "__main__":

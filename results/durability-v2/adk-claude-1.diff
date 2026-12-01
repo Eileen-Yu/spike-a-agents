@@ -1,0 +1,132 @@
+ .gitignore     |    5 +
+ main.py        |   76 ++-
+ pyproject.toml |    1 +
+ run.sh         |    4 +
+ uv.lock        | 1671 +++++++++++++++++++++++++++++++++++++++++++++++++++-----
+ 5 files changed, 1611 insertions(+), 146 deletions(-)
+
+diff --git a/main.py b/main.py
+index 5ac80fd..341680f 100644
+--- a/main.py
++++ b/main.py
+@@ -1,21 +1,32 @@
+-"""Order-status agent built with Google ADK, served over HTTP.
++"""Order-status agent built with Google ADK, served over HTTP, durable on Diagrid.
+ 
+-POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
++POST /run {"prompt": "What's the status of order 42?"} -> {"run_id": "...", "answer": "..."}
++GET  /run/{run_id} -> the run's status and answer (read back after a crash dropped the request)
++
++Each model call and each tool call is a recorded step of a Dapr Workflow on Diagrid, so a
++run that was in flight when the process died resumes where it stopped when it comes back.
+ Uses OpenAI through LiteLLM so every sample needs the same key: OPENAI_API_KEY.
+-Run: uv run main.py
++Run: DAPR_API_TOKEN=... DAPR_GRPC_ENDPOINT=... DAPR_HTTP_ENDPOINT=... uv run main.py
+ """
+ 
++import json
++import logging
+ import os
++import uuid
++from contextlib import asynccontextmanager
++from typing import Optional
+ 
+ import uvicorn
+-from fastapi import FastAPI
++from dapr.ext.workflow import DaprWorkflowClient
++from diagrid.agent.adk import DaprWorkflowAgentRunner
++from fastapi import FastAPI, HTTPException
+ from google.adk.agents import Agent
+ from google.adk.models.lite_llm import LiteLlm
+-from google.adk.runners import Runner
+-from google.adk.sessions import InMemorySessionService
+-from google.genai import types
++from google.adk.tools import FunctionTool
+ from pydantic import BaseModel
+ 
++logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(levelname)s %(message)s")
++
+ MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+ APP_NAME = "order_agent"
+ 
+@@ -29,32 +40,57 @@ agent = Agent(
+     name="order_agent",
+     model=LiteLlm(model=f"openai/{MODEL}"),
+     instruction="You are a customer support agent. Use your tools to answer questions about orders.",
+-    tools=[get_order_status],
++    # FunctionTool is what ADK wraps a plain function in anyway; the Diagrid runner
++    # needs it explicit because it registers tools by their .name.
++    tools=[FunctionTool(get_order_status)],
+ )
+-sessions = InMemorySessionService()
+-runner = Runner(agent=agent, app_name=APP_NAME, session_service=sessions)
++
++# The Diagrid adapter runs the ADK loop as a workflow: one activity per model call and
++# one per tool call. start() registers the worker and resumes runs left in flight.
++runner = DaprWorkflowAgentRunner(agent=agent, name=os.getenv("AGENT_NAME", "order-agent"))
+ 
+ 
+-async def ask(prompt: str) -> str:
+-    session = await sessions.create_session(app_name=APP_NAME, user_id="user")
+-    message = types.Content(role="user", parts=[types.Part(text=prompt)])
+-    answer = ""
+-    async for event in runner.run_async(user_id="user", session_id=session.id, new_message=message):
+-        if event.is_final_response() and event.content and event.content.parts:
+-            answer = "".join(part.text or "" for part in event.content.parts)
+-    return answer
++@asynccontextmanager
++async def lifespan(_: FastAPI):
++    runner.start()
++    try:
++        yield
++    finally:
++        runner.shutdown()
+ 
+ 
+-app = FastAPI()
++app = FastAPI(lifespan=lifespan)
+ 
+ 
+ class RunRequest(BaseModel):
+     prompt: str
++    run_id: Optional[str] = None
+ 
+ 
+ @app.post("/run")
+ async def run(req: RunRequest) -> dict:
+-    return {"answer": await ask(req.prompt)}
++    run_id = req.run_id or f"order-run-{uuid.uuid4().hex[:12]}"
++    async for event in runner.run_async(
++        user_message=req.prompt, session_id=run_id, user_id="user", app_name=APP_NAME, workflow_id=run_id
++    ):
++        if event["type"] == "workflow_started":
++            logging.getLogger("order_agent").info("run started: %s", run_id)
++        elif event["type"] == "workflow_completed":
++            return {"run_id": run_id, "answer": event.get("final_response") or ""}
++        elif event["type"] in ("workflow_failed", "workflow_error"):
++            raise HTTPException(status_code=500, detail={"run_id": run_id, "error": event.get("error")})
++    raise HTTPException(status_code=500, detail={"run_id": run_id, "error": "run ended without a result"})
++
++
++@app.get("/run/{run_id}")
++def get_run(run_id: str) -> dict:
++    state = DaprWorkflowClient().get_workflow_state(run_id, fetch_payloads=True)
++    if state is None:
++        raise HTTPException(status_code=404, detail="run not found")
++    answer = None
++    if state.serialized_output:
++        answer = json.loads(state.serialized_output).get("final_response")
++    return {"run_id": run_id, "status": state.runtime_status.name, "answer": answer}
+ 
+ 
+ if __name__ == "__main__":
+diff --git a/pyproject.toml b/pyproject.toml
+index 7a3a550..0761b60 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -7,4 +7,5 @@ dependencies = [
+     "uvicorn",
+     "google-adk>=2.14",
+     "litellm",
++    "diagrid[adk]>=0.5.4",
+ ]

@@ -1,0 +1,282 @@
+ __pycache__/main.cpython-312.pyc |  Bin 0 -> 12224 bytes
+ main.py                          |  221 ++-
+ pyproject.toml                   |    1 +
+ uv.lock                          | 2809 +++++++++++++++++++++++++++++++++-----
+ 4 files changed, 2668 insertions(+), 363 deletions(-)
+
+diff --git a/main.py b/main.py
+index c88eafb..34af4f1 100644
+--- a/main.py
++++ b/main.py
+@@ -1,27 +1,56 @@
+-"""Order-status agent built with LangGraph, served over HTTP.
++"""Durable LangGraph order-status agent, served over HTTP.
+ 
+-POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
+-Needs OPENAI_API_KEY. Run: uv run main.py
++POST /run {"prompt": "What's the status of order 42?"} ->
++{"answer": "...", "run_id": "..."}
++
++When the same ``run_id`` is retried after a crash, the request waits for the
++existing workflow instance instead of starting over.
++
++Needs ``OPENAI_API_KEY``. Run locally with ``uv run main.py``.
+ """
+ 
++from __future__ import annotations
++
++import asyncio
++import json
+ import os
++import time
++import uuid
++from contextlib import asynccontextmanager
++from typing import Any
+ 
+ import uvicorn
+-from fastapi import FastAPI
++from dapr.ext.workflow import WorkflowStatus
++from diagrid.agent.langgraph import DaprWorkflowGraphRunner
++from diagrid.agent.langgraph.models import GraphWorkflowOutput
++from dotenv import load_dotenv
++from fastapi import FastAPI, HTTPException
+ from langchain_core.messages import HumanMessage, SystemMessage
+ from langchain_core.tools import tool
+ from langchain_openai import ChatOpenAI
+ from langgraph.graph import START, MessagesState, StateGraph
+ from langgraph.prebuilt import ToolNode, tools_condition
+-from pydantic import BaseModel
++from pydantic import BaseModel, Field
++
++load_dotenv()
+ 
+ MODEL = os.getenv("OPENAI_MODEL", "gpt-4o-mini")
+ SYSTEM = "You are a customer support agent. Use your tools to answer questions about orders."
++PORT = int(os.getenv("PORT", "8000"))
++HOST = os.getenv("HOST", "0.0.0.0")
++GRAPH_NAME = os.getenv("GRAPH_NAME") or os.getenv("APP_ID") or "order-agent-langgraph-durable"
++CRASH_TEST_TOOL_DELAY_SECONDS = float(os.getenv("CRASH_TEST_TOOL_DELAY_SECONDS", "0"))
++
++
++def _sleep_for_crash_test() -> None:
++    if CRASH_TEST_TOOL_DELAY_SECONDS > 0:
++        time.sleep(CRASH_TEST_TOOL_DELAY_SECONDS)
+ 
+ 
+ @tool
+ def get_order_status(order_id: str) -> str:
+     """Look up the shipping status of an order by its id."""
++    _sleep_for_crash_test()
+     return f"Order {order_id}: shipped, arriving Friday."
+ 
+ 
+@@ -40,24 +69,192 @@ builder.add_edge(START, "agent")
+ builder.add_conditional_edges("agent", tools_condition)
+ builder.add_edge("tools", "agent")
+ graph = builder.compile()
++runner = DaprWorkflowGraphRunner(
++    graph=graph,
++    name=GRAPH_NAME,
++    instructions=SYSTEM,
++    role="customer support agent",
++)
++
++
++def _graph_input(prompt: str) -> dict[str, Any]:
++    return {"messages": [HumanMessage(prompt)]}
++
++
++def _extract_text_content(content: Any) -> str:
++    if isinstance(content, str):
++        return content
++    if isinstance(content, list):
++        parts: list[str] = []
++        for item in content:
++            if isinstance(item, dict):
++                text = item.get("text")
++                if text:
++                    parts.append(str(text))
++            else:
++                parts.append(str(item))
++        return "".join(parts)
++    return str(content)
++
++
++def _extract_answer(output: dict[str, Any]) -> str:
++    messages = output.get("messages") or []
++    if not messages:
++        raise ValueError("workflow completed without messages")
++
++    last_message = messages[-1]
++    content = getattr(last_message, "content", None)
++    if content is None and isinstance(last_message, dict):
++        content = last_message.get("content")
++    if content is None:
++        return str(last_message)
++    return _extract_text_content(content)
++
++
++def _parse_completed_output(serialized_output: Any) -> dict[str, Any]:
++    if serialized_output is None:
++        return {}
++    payload = (
++        json.loads(serialized_output)
++        if isinstance(serialized_output, str)
++        else serialized_output
++    )
++    return GraphWorkflowOutput.from_dict(payload).output
++
++
++def _existing_state(run_id: str):
++    if not runner._workflow_client:
++        raise RuntimeError("workflow client not started")
++    return runner._workflow_client.get_workflow_state(instance_id=run_id)
++
++
++async def _wait_for_existing_workflow(run_id: str, poll_interval: float = 0.5) -> dict[str, Any]:
++    while True:
++        state = _existing_state(run_id)
++        if state is None:
++            raise HTTPException(status_code=404, detail=f"Workflow {run_id} not found")
++
++        if state.runtime_status == WorkflowStatus.COMPLETED:
++            return _parse_completed_output(state.serialized_output)
++
++        if state.runtime_status == WorkflowStatus.FAILED:
++            detail = "Workflow failed"
++            if state.failure_details:
++                detail = getattr(state.failure_details, "message", str(state.failure_details))
++            raise HTTPException(status_code=500, detail=detail)
+ 
++        if state.runtime_status == WorkflowStatus.TERMINATED:
++            raise HTTPException(status_code=500, detail=f"Workflow {run_id} was terminated")
+ 
+-async def ask(prompt: str) -> str:
+-    result = await graph.ainvoke({"messages": [HumanMessage(prompt)]})
+-    return result["messages"][-1].content
++        await asyncio.sleep(poll_interval)
+ 
+ 
+-app = FastAPI()
++async def _start_or_resume(prompt: str, run_id: str, thread_id: str | None) -> tuple[dict[str, Any], bool]:
++    state = _existing_state(run_id)
++    if state is not None:
++        output = await _wait_for_existing_workflow(run_id)
++        return output, True
++
++    graph_input = _graph_input(prompt)
++    async for event in runner.run_async(
++        input=graph_input,
++        thread_id=thread_id or run_id,
++        workflow_id=run_id,
++    ):
++        if event["type"] == "workflow_completed":
++            return event["output"], False
++        if event["type"] == "workflow_failed":
++            raise HTTPException(status_code=500, detail=event.get("error", "Workflow failed"))
++
++    raise HTTPException(status_code=500, detail="Workflow ended without a completion event")
++
++
++@asynccontextmanager
++async def lifespan(_: FastAPI):
++    runner.start()
++    try:
++        yield
++    finally:
++        runner.shutdown()
++
++
++app = FastAPI(lifespan=lifespan)
+ 
+ 
+ class RunRequest(BaseModel):
+     prompt: str
++    run_id: str | None = Field(default=None, description="Optional durable workflow instance id")
++    thread_id: str | None = None
++
++
++class AgentRunRequest(BaseModel):
++    task: str | None = None
++    prompt: str | None = None
++    session_id: str | None = None
++    thread_id: str | None = None
++    run_id: str | None = None
++
++
++@app.get("/healthz")
++async def healthz() -> dict[str, str]:
++    return {"status": "ok"}
+ 
+ 
+ @app.post("/run")
+-async def run(req: RunRequest) -> dict:
+-    return {"answer": await ask(req.prompt)}
++async def run(req: RunRequest) -> dict[str, Any]:
++    run_id = req.run_id or f"order-{uuid.uuid4().hex[:12]}"
++    output, resumed = await _start_or_resume(req.prompt, run_id, req.thread_id)
++    return {
++        "answer": _extract_answer(output),
++        "run_id": run_id,
++        "resumed": resumed,
++    }
++
++
++@app.get("/run/{run_id}")
++async def run_status(run_id: str) -> dict[str, Any]:
++    state = _existing_state(run_id)
++    if state is None:
++        raise HTTPException(status_code=404, detail="Workflow not found")
++
++    result: dict[str, Any] = {
++        "run_id": run_id,
++        "status": str(state.runtime_status),
++    }
++
++    if state.runtime_status == WorkflowStatus.COMPLETED:
++        output = _parse_completed_output(state.serialized_output)
++        result["answer"] = _extract_answer(output)
++
++    if state.failure_details:
++        result["error"] = getattr(state.failure_details, "message", str(state.failure_details))
++
++    return result
++
++
++@app.post("/agent/run")
++async def agent_run(req: AgentRunRequest) -> dict[str, Any]:
++    prompt = req.prompt or req.task
++    if not prompt:
++        raise HTTPException(status_code=400, detail="Expected 'prompt' or 'task'")
++
++    run_id = req.run_id or f"agent-{uuid.uuid4().hex[:12]}"
++    output, resumed = await _start_or_resume(
++        prompt=prompt,
++        run_id=run_id,
++        thread_id=req.thread_id or req.session_id,
++    )
++    return {
++        "answer": _extract_answer(output),
++        "instance_id": run_id,
++        "resumed": resumed,
++    }
++
++
++@app.get("/agent/run/{run_id}")
++async def agent_run_status(run_id: str) -> dict[str, Any]:
++    return await run_status(run_id)
+ 
+ 
+ if __name__ == "__main__":
+-    uvicorn.run(app, host="0.0.0.0", port=int(os.getenv("PORT", "8000")))
++    uvicorn.run(app, host=HOST, port=PORT)
+diff --git a/pyproject.toml b/pyproject.toml
+index d1d7f38..478e0ac 100644
+--- a/pyproject.toml
++++ b/pyproject.toml
+@@ -7,4 +7,5 @@ dependencies = [
+     "uvicorn",
+     "langgraph>=1.2",
+     "langchain-openai>=1.8",
++    "diagrid[langgraph]>=0.5.4",
+ ]

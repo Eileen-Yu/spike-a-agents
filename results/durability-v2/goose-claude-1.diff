@@ -1,0 +1,321 @@
+ .gitignore   |    5 +
+ Cargo.lock   | 2155 ++++++++++++++++++++++++++++++++++++++++++++++++++++++----
+ Cargo.toml   |    8 +-
+ run-agent.sh |   17 +
+ src/main.rs  |  267 ++++++--
+ 5 files changed, 2262 insertions(+), 190 deletions(-)
+
+diff --git a/Cargo.toml b/Cargo.toml
+index a44cbee..e198dde 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -4,7 +4,13 @@ version = "0.1.0"
+ edition = "2021"
+ 
+ [dependencies]
++agent-client-protocol = "2.2.0"
++anyhow = "1.0.105"
+ axum = "0.7"
++dapr = { version = "0.19.0", features = ["workflow"] }
++diagrid-goose = "0.1.1"
++env_logger = "0.11.12"
++log = "0.4.35"
+ serde = { version = "1", features = ["derive"] }
+ serde_json = "1"
+-tokio = { version = "1", features = ["macros", "process", "rt-multi-thread"] }
++tokio = { version = "1", features = ["full", "macros", "process", "rt-multi-thread"] }
+diff --git a/src/main.rs b/src/main.rs
+index 6bc664e..a16c3dd 100644
+--- a/src/main.rs
++++ b/src/main.rs
+@@ -1,64 +1,249 @@
+-//! Order-status agent built on Goose, served over HTTP.
++//! Order-status agent built on Goose, served over HTTP, made durable with
++//! Diagrid Catalyst through the `diagrid-goose` adapter.
+ //!
+-//! Goose is a CLI agent, so each request runs `goose run` headless with the
+-//! developer extension, which lets it call `./order-status.sh` as its tool.
++//! Each request is a Dapr Workflow run (`OrderAgentRun`) with two recorded steps:
++//!   1. `open_goose_session` - create the Goose session the run will use.
++//!   2. `run_goose_turn`     - the adapter's activity: one Goose turn (model
++//!      calls + the `./order-status.sh` tool call) against that session.
+ //!
+-//! POST /run {"prompt": "What's the status of order 42?"} -> {"answer": "..."}
+-//! Needs the Goose CLI and a configured provider (`goose configure`, or
+-//! GOOSE_PROVIDER, GOOSE_MODEL and the provider's key). Run: cargo run
++//! The session is created as its own step so that, if the process dies in the
++//! middle of the turn, the retried turn reloads the same Goose session, sees
++//! the prompt (and any tool calls) that already happened, and continues from
++//! there instead of starting the conversation over.
++//!
++//! POST /run {"prompt": "What's the status of order 42?"}
++//!   -> {"run_id": "...", "answer": "..."}   (waits for the run)
++//! GET  /run/:run_id -> {"run_id", "status", "answer"?}   (read a run back,
++//!   e.g. one whose HTTP request was cut off by a crash)
++//!
++//! Needs the Goose CLI, the provider's key (e.g. ANTHROPIC_API_KEY) and the
++//! Catalyst connection (DAPR_API_TOKEN, DAPR_GRPC_ENDPOINT, DAPR_HTTP_ENDPOINT).
++
++use std::path::PathBuf;
++use std::str::FromStr;
++use std::time::Duration;
+ 
+-use axum::{http::StatusCode, routing::post, Json, Router};
+-use serde::Deserialize;
++use agent_client_protocol::schema::v1::{InitializeRequest, NewSessionRequest};
++use agent_client_protocol::schema::ProtocolVersion;
++use agent_client_protocol::{AcpAgent, AcpAgentConfig, Agent, ConnectionTo};
++use axum::extract::{Path, State};
++use axum::{http::StatusCode, routing::{get, post}, Json, Router};
++use dapr::workflow::{
++    ActivityContext, ActivityOptions, FetchOptions, RegistryExt, RetryPolicy, RuntimeStatus,
++    ScheduleOptions, WorkflowContext, WorkflowContextExt, WorkflowError,
++    WorkflowSchedulingClient,
++};
++use diagrid_goose::{RunTurnInput, RunTurnOutput};
++use serde::{Deserialize, Serialize};
+ use serde_json::{json, Value};
+-use tokio::process::Command;
+ 
+ const INSTRUCTIONS: &str = "You are a customer support agent. To look up an order, run \
+ `./order-status.sh <order_id>` in the current directory and answer from its output.";
+ 
+-#[derive(Deserialize)]
+-struct RunRequest {
++const WORKFLOW_NAME: &str = "OrderAgentRun";
++const OPEN_SESSION_ACTIVITY: &str = "open_goose_session";
++
++/// How to start Goose: the same provider, model and builtin extension the
++/// agent used before, now spoken to over ACP instead of `goose run`.
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct GooseLaunch {
++    program: String,
++    args: Vec<String>,
++    env: Vec<(String, String)>,
++    cwd: PathBuf,
++}
++
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct OrderRunInput {
++    launch: GooseLaunch,
+     prompt: String,
+ }
+ 
+-async fn run(Json(req): Json<RunRequest>) -> Result<Json<Value>, (StatusCode, String)> {
+-    let goose = std::env::var("GOOSE_BIN").unwrap_or_else(|_| "goose".to_string());
++#[derive(Debug, Clone, Serialize, Deserialize)]
++struct OrderRunOutput {
++    session_id: String,
++    answer: String,
++}
++
++fn goose_launch() -> GooseLaunch {
+     let provider = std::env::var("GOOSE_PROVIDER").unwrap_or_else(|_| "anthropic".to_string());
+     let model = std::env::var("GOOSE_MODEL")
+         .or_else(|_| std::env::var("CLAUDE_MODEL"))
+         .unwrap_or_else(|_| "claude-sonnet-4-5".to_string());
+-    let output = Command::new(goose)
+-        .args([
+-            "run",
+-            "--provider",
+-            &provider,
+-            "--model",
+-            &model,
+-            "--no-session",
+-            "--quiet",
+-            "--with-builtin",
+-            "developer",
+-            "--text",
+-        ])
+-        .arg(format!("{INSTRUCTIONS}\n\n{}", req.prompt))
+-        .output()
++    GooseLaunch {
++        program: std::env::var("GOOSE_BIN").unwrap_or_else(|_| "goose".to_string()),
++        args: vec!["acp".into(), "--with-builtin".into(), "developer".into()],
++        // Non-secret settings only: this is recorded in the workflow input.
++        // API keys stay in the worker's own environment, which Goose inherits.
++        env: vec![
++            ("GOOSE_PROVIDER".into(), provider),
++            ("GOOSE_MODEL".into(), model),
++        ],
++        cwd: std::env::current_dir().expect("cwd"),
++    }
++}
++
++fn retry_policy() -> RetryPolicy {
++    RetryPolicy::new(3, Duration::from_secs(5)).with_backoff_coefficient(2.0)
++}
++
++/// Orchestrator: open a session (recorded), then run the turn in it (recorded).
++async fn order_agent_run(ctx: WorkflowContext) -> dapr::workflow::Result<Option<String>> {
++    let input: OrderRunInput = ctx.get_input_typed()?;
++
++    let session_id: String = ctx
++        .call_activity_with_options_typed(
++            OPEN_SESSION_ACTIVITY,
++            ActivityOptions::new()
++                .try_with_input(input.launch.clone())?
++                .with_retry_policy(retry_policy()),
++        )
++        .await?;
++
++    let turn: RunTurnOutput = ctx
++        .call_activity_with_options_typed(
++            diagrid_goose::ACTIVITY_NAME,
++            ActivityOptions::new()
++                .try_with_input(RunTurnInput {
++                    program: input.launch.program,
++                    args: input.launch.args,
++                    env: input.launch.env,
++                    cwd: input.launch.cwd,
++                    session_id: Some(session_id.clone()),
++                    prompt_count: 0,
++                    task: format!("{INSTRUCTIONS}\n\n{}", input.prompt),
++                })?
++                .with_retry_policy(retry_policy()),
++        )
++        .await?;
++
++    Ok(Some(serde_json::to_string(&OrderRunOutput {
++        session_id,
++        answer: turn.response_text.trim().to_string(),
++    })?))
++}
++
++/// Activity: spawn `goose acp`, create an empty session, return its id.
++async fn open_goose_session_activity(
++    _ctx: ActivityContext,
++    input: Option<String>,
++) -> dapr::workflow::Result<Option<String>> {
++    let launch: GooseLaunch = serde_json::from_str(
++        input
++            .as_deref()
++            .ok_or_else(|| WorkflowError::Other("missing input".into()))?,
++    )?;
++    let session_id = open_session(launch)
++        .await
++        .map_err(|e| WorkflowError::Other(e.to_string()))?;
++    log::info!("opened goose session {session_id}");
++    Ok(Some(serde_json::to_string(&session_id)?))
++}
++
++async fn open_session(launch: GooseLaunch) -> anyhow::Result<String> {
++    let mut config = AcpAgentConfig::new(PathBuf::from_str(&launch.program)?);
++    for arg in &launch.args {
++        config = config.arg(arg.clone());
++    }
++    config = config.envs(launch.env.iter().cloned());
++    let cwd = launch.cwd.clone();
++    let id = agent_client_protocol::Client
++        .builder()
++        .connect_with(AcpAgent::new(config), move |cx: ConnectionTo<Agent>| async move {
++            cx.send_request(InitializeRequest::new(ProtocolVersion::V1))
++                .block_task()
++                .await?;
++            let resp = cx
++                .send_request(NewSessionRequest::new(cwd))
++                .block_task()
++                .await?;
++            Ok::<_, agent_client_protocol::Error>(resp.session_id)
++        })
++        .await?;
++    Ok(id.to_string())
++}
++
++#[derive(Deserialize)]
++struct RunRequest {
++    prompt: String,
++}
++
++type ApiError = (StatusCode, String);
++
++fn internal(e: impl std::fmt::Display) -> ApiError {
++    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
++}
++
++async fn read_run(client: &mut WorkflowSchedulingClient, run_id: &str, wait: bool) -> Result<Value, ApiError> {
++    let opts = FetchOptions::new().with_fetch_payloads(true);
++    let meta = if wait {
++        client
++            .wait_for_workflow_completion_with_options(run_id, opts, Some(Duration::from_secs(900)))
++            .await
++    } else {
++        client.fetch_workflow_metadata(run_id, opts).await
++    }
++    .map_err(internal)?;
++    let mut body = json!({ "run_id": run_id, "status": format!("{:?}", meta.runtime_status) });
++    if meta.runtime_status == RuntimeStatus::Completed {
++        let out: OrderRunOutput =
++            serde_json::from_str(meta.serialized_output.as_deref().unwrap_or_default()).map_err(internal)?;
++        body["answer"] = json!(out.answer);
++        body["goose_session_id"] = json!(out.session_id);
++    } else if let Some(f) = meta.failure_details {
++        body["error"] = json!(format!("{f:?}"));
++    }
++    Ok(body)
++}
++
++async fn run(
++    State(client): State<WorkflowSchedulingClient>,
++    Json(req): Json<RunRequest>,
++) -> Result<Json<Value>, ApiError> {
++    let mut client = client.clone();
++    let input = OrderRunInput { launch: goose_launch(), prompt: req.prompt };
++    let run_id = client
++        .schedule_workflow(WORKFLOW_NAME, ScheduleOptions::new().try_with_input(input).map_err(internal)?)
+         .await
+-        .map_err(|e| (StatusCode::INTERNAL_SERVER_ERROR, format!("can't run goose: {e}")))?;
+-    if !output.status.success() {
+-        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+-        return Err((StatusCode::INTERNAL_SERVER_ERROR, stderr));
++        .map_err(internal)?;
++    println!("started run {run_id}");
++    let body = read_run(&mut client, &run_id, true).await?;
++    if body.get("answer").is_none() {
++        return Err((StatusCode::INTERNAL_SERVER_ERROR, body.to_string()));
+     }
+-    let answer = String::from_utf8_lossy(&output.stdout).trim().to_string();
+-    Ok(Json(json!({ "answer": answer })))
++    Ok(Json(body))
++}
++
++async fn get_run(
++    State(client): State<WorkflowSchedulingClient>,
++    Path(run_id): Path<String>,
++) -> Result<Json<Value>, ApiError> {
++    Ok(Json(read_run(&mut client.clone(), &run_id, false).await?))
+ }
+ 
+ #[tokio::main]
+-async fn main() {
++async fn main() -> anyhow::Result<()> {
++    env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("info")).init();
++
++    // Connects to the Catalyst sidecar (TLS + DAPR_API_TOKEN) or a local one.
++    let mut client = diagrid_goose::workflow_client().await?;
++    diagrid_goose::register(client.registry_mut());
++    client.registry_mut().add_workflow(WORKFLOW_NAME, order_agent_run);
++    client
++        .registry_mut()
++        .add_activity(OPEN_SESSION_ACTIVITY, open_goose_session_activity);
++    // Starting the worker is also what picks up runs left in flight by a crash.
++    let worker = client.start_worker().await?;
++    println!("workflow worker started (pid {})", std::process::id());
++
+     let port = std::env::var("PORT").unwrap_or_else(|_| "8000".to_string());
+-    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}"))
+-        .await
+-        .expect("bind");
++    let listener = tokio::net::TcpListener::bind(format!("0.0.0.0:{port}")).await?;
+     println!("listening on :{port}");
+-    axum::serve(listener, Router::new().route("/run", post(run)))
+-        .await
+-        .expect("serve");
++    let app = Router::new()
++        .route("/run", post(run))
++        .route("/run/:run_id", get(get_run))
++        .with_state(client.scheduling_client());
++    axum::serve(listener, app).await?;
++    worker.shutdown().await?;
++    Ok(())
+ }
