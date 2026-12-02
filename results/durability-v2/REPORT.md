@@ -21,7 +21,7 @@ The harness grades each run, not the model:
 | Client | Passed | Notes |
 |---|---|---|
 | **Claude** | **21/21** | Every framework. Median 3.3M tokens in, 4m18s |
-| Copilot | 1/2 | BYOA passed. LangGraph resumed and its run is `COMPLETED`, but Copilot never checked that run's answer and graded itself a fail. 28 min, 11.1M tokens |
+| Copilot | **2/2** | BYOA passed first time. LangGraph passed on the re-run with `f4cbcc4`, see below |
 | Codex | **2/2** | Re-run on 12-01 with `c01beed` (#98 rebased on #99), after the user-level skills were updated. See below |
 
 Each passing run says in its RESULT how it knew the run resumed. In the ones I read
@@ -71,13 +71,20 @@ The pilot runs found these, and `ba053f8` fixed them before this run:
 | Eino | claude | ok | yes | ok | COMPLETED | 4.9M | 8m20s |
 | Mastra | claude | ok | yes | ok | COMPLETED | 3.6M | 3m59s |
 | Goose | claude | ok | yes | ok | COMPLETED | 4.3M | 38m04s* |
-| LangGraph | copilot | fail-crash | yes | self-graded fail | COMPLETED | 11.1M | 28m37s |
+| LangGraph | copilot #1 | fail-crash | yes | self-graded fail | COMPLETED | 11.1M | 28m37s |
+| LangGraph | copilot #2 (`f4cbcc4`) | ok | yes | ok | COMPLETED | 5.1M | 11m33s |
 | BYOA | copilot | ok | yes | ok | COMPLETED | 4.9M | 6m04s |
 
 \* The laptop slept during this cell; its time is wall clock.
 
 The pilot (`../durability-v1/`) ran before the fixes, on LangGraph and BYOA only. Its first four
 cells are `not-run`: the plugin's MCP sign-in did not carry over to `--plugin-dir`.
+
+**Copilot's LangGraph run needed a skill fix.** On the first try it resumed the run, then
+confirmed "shipped" on a fresh run instead of the resumed one, and graded itself a fail.
+`f4cbcc4` says the proof is the answer of the run that was killed. On the re-run Copilot read
+that run's answer, and Diagrid shows the run `COMPLETED`. The harness missed the RESULT's
+format, so I graded this row by hand.
 
 ## Next
 

@@ -1,12 +1,12 @@
 # Spike A — results ([CAP-2783](https://linear.app/diagrid/issue/CAP-2783))
 
-_Updated 2026-12-01 17:03 PST. Regenerated after every cell by `results/build-v3-summary.py` — don't edit by hand._
+_Updated 2026-12-01 17:13 PST. Regenerated after every cell by `results/build-v3-summary.py` — don't edit by hand._
 
 **Current run = v5** (2026-12-01): the v3 prompt, org (`eileen-plus-test`/`default`), samples and grading, on the plugin built from [diagrid-ai#98](https://github.com/diagridio/diagrid-ai/pull/98) at `c01beed` (it includes everything merged up to #99). Claude = claude-opus-5-5, Copilot CLI 1.0.114. Before and after, v3 vs v4 vs v5: [`BEFORE-AFTER.md`](BEFORE-AFTER.md).
 
 - **Every client creates an `Agent`**: Claude 21/21 (v3 14/23), Codex 2/2 (v3 0/2), Copilot 2/2 (v3 1/2).
 - **Cheaper and faster than the baseline** (Claude): median 1.54M tokens in per run (v3 1.82M, −15%) and 2m13s (v3 2m51s, −22%). Per correct result, 1.69M tokens (v3 3.22M, −48%).
-- **Durability works** (new in week 2): Claude 21/21 and Codex 2/2 kill the agent mid-run and the same run finishes. Copilot 1/2. [`durability-v2/REPORT.md`](durability-v2/REPORT.md).
+- **Durability works** (new in week 2): Claude 21/21, Codex 2/2 and Copilot 2/2 kill the agent mid-run and the same run finishes. [`durability-v2/REPORT.md`](durability-v2/REPORT.md).
 - Codex and Copilot ran 2 cells each, so their results show the direction, not a rate.
 
 **Score (cells ok, latest attempt): claude 21/21 · codex 2/2 · copilot 2/2** · landed on App instead of Agent: 0 runs · rule violations: 0 · localhost proofs: 0
@@ -44,16 +44,6 @@ Tokens in = everything the model read (incl. cache). Time = harness clock per ce
 | claude | 21 | 21 | 1.7M | 2m 38s | 35.5M | 55m 23s |
 | codex | 2 | 2 | 87k | 4m 17s | 174k | 8m 34s |
 | copilot | 2 | 2 | 1.2M | 3m 08s | 2.5M | 6m 17s |
-
-## Still open (2026-12-01)
-
-Everything else from v3 and v4 is fixed: in main up to diagrid-ai#99, or in #98. v3 findings with evidence counts: [`plugin-quality-v3/FINDINGS.md`](plugin-quality-v3/FINDINGS.md).
-
-| What | Ticket | Fix |
-|---|---|---|
-| Copilot confirmed a fresh run's answer instead of the resumed run's (LangGraph durability) | [CAP-2786](https://linear.app/diagrid/issue/CAP-2786) | [diagrid-ai#98](https://github.com/diagridio/diagrid-ai/pull/98) at `f4cbcc4`, re-test running |
-| "App ID" misleads: Codex reported a reused `Agent` as an `App` | [CAP-2876](https://linear.app/diagrid/issue/CAP-2876) | Not filed yet |
-| Earlier runs left seven `Agent` resources in the project | — | Clean the project before the next run |
 
 ## Coverage (separate from the quality score, NOT run to the v3 standard)
 

@@ -4,7 +4,7 @@
 
 ## Result (v5, 2026-12-01)
 
-On the plugin built from diagrid-ai#98 (which includes everything merged up to #99): **every client creates an `Agent`** (Claude 21/21, Codex 2/2, Copilot 2/2; v3 had 11/27 `App`). A connect costs **1.54M tokens and 2m13s** (Claude median), **15% and 22% below the v3 baseline**. The new durability step passes for Claude 21/21 and Codex 2/2. Before and after: [`results/BEFORE-AFTER.md`](results/BEFORE-AFTER.md).
+On the plugin built from diagrid-ai#98 (which includes everything merged up to #99): **every client creates an `Agent`** (Claude 21/21, Codex 2/2, Copilot 2/2; v3 had 11/27 `App`). A connect costs **1.54M tokens and 2m13s** (Claude median), **15% and 22% below the v3 baseline**. The new durability step passes for Claude 21/21, Codex 2/2 and Copilot 2/2. Before and after: [`results/BEFORE-AFTER.md`](results/BEFORE-AFTER.md).
 
 | | |
 |---|---|

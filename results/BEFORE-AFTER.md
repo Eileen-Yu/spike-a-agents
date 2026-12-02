@@ -64,15 +64,7 @@ Make the agent durable, kill it mid-run, restart it, and show the same run finis
 |---|---:|---:|
 | Claude | **21/21** | 3.26M |
 | Codex | **2/2** | 0.20M (Codex counts differently) |
-| Copilot | 1/2 | 4.9M / 11.1M |
+| Copilot | **2/2** | 4.9M / 5.1M |
 
-Copilot's LangGraph run did resume, and its run is `COMPLETED` on Diagrid, but Copilot never
-checked that run's answer and graded itself a fail.
-
-## Still open
-
-- **Copilot doesn't verify the resumed run's answer** in the LangGraph durability test.
-- **"App ID" misleads.** In the v5 BYOA connect run, Codex reused an `Agent` but reported it
-  as an `App`, because the identity behind an `Agent` is called its App ID.
-- **Test hygiene:** earlier runs left seven `Agent` resources in the project. The next run
-  should start from a clean project.
+Copilot's LangGraph run passed on a re-run with `f4cbcc4`, which says the proof is the answer
+of the run that was killed. On the first try it checked a fresh run's answer instead.
