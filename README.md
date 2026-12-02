@@ -2,9 +2,9 @@
 
 [CAP-2783](https://linear.app/diagrid/issue/CAP-2783). Give a coding agent a plain agent that knows nothing about Catalyst, in each supported framework, and say "deploy it to Diagrid Catalyst and run it there, as-is". Using **only the plugin's skills and MCP**, can it get one request **through Catalyst** to answer "order 42 → shipped"? No workflow runner and no identity middleware: those are week 2 (CAP-2550, CAP-2788).
 
-## Result (v4, 2026-11-30)
+## Result (v5, 2026-12-01)
 
-**Claude 21/21 and Copilot 2/2, all created an `Agent` · Codex: BYOA `Agent`, LangGraph still `App`.** The CAP-2876 fix works for Claude and Copilot: in v3 (2026-11-19) 11/27 runs created an App instead of an Agent. A correct connect (Claude) now costs **29% fewer tokens and 37% less time** than in v3, because almost no run is wasted on the wrong resource.
+On the plugin built from diagrid-ai#98 (which includes everything merged up to #99): **every client creates an `Agent`** (Claude 21/21, Codex 2/2, Copilot 2/2; v3 had 11/27 `App`). A connect costs **1.54M tokens and 2m13s** (Claude median), **15% and 22% below the v3 baseline**. The new durability step passes for Claude 21/21 and Codex 2/2. Before and after: [`results/BEFORE-AFTER.md`](results/BEFORE-AFTER.md).
 
 | | |
 |---|---|

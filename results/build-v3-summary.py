@@ -14,7 +14,7 @@ import csv, datetime, re, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent            # results/
-OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "plugin-quality-v4"
+OUT = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "plugin-quality-v5"
 ROUND = OUT.name.rsplit("-", 1)[-1]                # "v4"
 LEDGER = OUT / "ledger.tsv"
 SUMMARY = HERE / "SUMMARY.md"
@@ -311,12 +311,12 @@ def build():
         "",
         f"_Updated {now}. Regenerated after every cell by `results/build-v3-summary.py` — don't edit by hand._",
         "",
-        "**Current run = v4** (2026-11-30): the v3 prompt, org (`eileen-plus-test`/`default`), samples and grading, re-run on plugin 0.12.2 to check the Spike A fixes. Claude = claude-opus-5-5. Full report: [`plugin-quality-v4/REPORT.md`](plugin-quality-v4/REPORT.md).",
-        "",
-        "- **Claude and Copilot: all `Agent`** (v3: Claude 14/22, Copilot 1/2). The CAP-2876 fix works for both. Copilot CLI 1.0.114.",
-        "- **Codex: BYOA `Agent`, LangGraph still `App`** (12-01 re-run). LangGraph follows `diagrid-agent-scaffold` and `diagrid-develop` and never reaches the connect path in `diagrid-deploy`. Fixed by diagrid-ai#98 and #99, both in review.",
-        "- **Cost per correct result** (`Agent`, through Catalyst): **29% fewer tokens** (3.22M → 2.28M) and **37% less time** (4m53s → 3m04s). [Details](plugin-quality-v4/REPORT.md#cost-v3-vs-v4-claude).",
-        "- 8 instruction gaps left (proof step hides the answer 20/23, Agent endpoint unexplained 12/23, readiness 12/23, ...). Fixes are in review in diagrid-ai#99.",
+        '**Current run = v5** (2026-12-01): the v3 prompt, org (`eileen-plus-test`/`default`), samples and grading, on the plugin built from [diagrid-ai#98](https://github.com/diagridio/diagrid-ai/pull/98) at `c01beed` (it includes everything merged up to #99). Claude = claude-opus-5-5, Copilot CLI 1.0.114. Before and after, v3 vs v4 vs v5: [`BEFORE-AFTER.md`](BEFORE-AFTER.md).',
+        '',
+        '- **Every client creates an `Agent`**: Claude 21/21 (v3 14/23), Codex 2/2 (v3 0/2), Copilot 2/2 (v3 1/2).',
+        '- **Cheaper and faster than the baseline** (Claude): median 1.54M tokens in per run (v3 1.82M, −15%) and 2m13s (v3 2m51s, −22%). Per correct result, 1.69M tokens (v3 3.22M, −48%).',
+        '- **Durability works** (new in week 2): Claude 21/21 and Codex 2/2 kill the agent mid-run and the same run finishes. Copilot 1/2. [`durability-v2/REPORT.md`](durability-v2/REPORT.md).',
+        '- Codex and Copilot ran 2 cells each, so their results show the direction, not a rate.',
         "",
         f"**Score (cells ok, latest attempt): {' · '.join(by_client)}** · landed on App instead of Agent: {kinds['App']} runs · rule violations: {len(violations)} · localhost proofs: {len(localhost)}",
         "",
@@ -330,19 +330,16 @@ def build():
         "",
         *cost,
         "",
-        "## Still open (2026-11-30)",
-        "",
-        "Everything else from v3 is fixed. v3 findings with evidence counts: [`plugin-quality-v3/FINDINGS.md`](plugin-quality-v3/FINDINGS.md).",
-        "",
-        "| What | Ticket | Fix |",
-        "|---|---|---|",
-        '| Codex LangGraph still creates an `App`, not an `Agent` | [CAP-2876](https://linear.app/diagrid/issue/CAP-2876) | [diagrid-ai#98](https://github.com/diagridio/diagrid-ai/pull/98) and [#99](https://github.com/diagridio/diagrid-ai/pull/99), in review |',
-        '| `diagrid call invoke -v` prints a live token (7/23) | [CAP-2926](https://linear.app/diagrid/issue/CAP-2926) | [diagrid-ai#99](https://github.com/diagridio/diagrid-ai/pull/99), in review |',
-        '| Skill describes the `diagrid_get_usage` response wrongly (8/23) | [CAP-2932](https://linear.app/diagrid/issue/CAP-2932) | [diagrid-ai#99](https://github.com/diagridio/diagrid-ai/pull/99), in review |',
-        '| Readiness and delete work differently from what the skills say (12/23, 7/23) | [CAP-2929](https://linear.app/diagrid/issue/CAP-2929) | [diagrid-ai#99](https://github.com/diagridio/diagrid-ai/pull/99), in review |',
-        '| Per-run cost not cut yet (2.28M tokens on average) | [CAP-2541](https://linear.app/diagrid/issue/CAP-2541) | Backlog. [diagrid-ai#99](https://github.com/diagridio/diagrid-ai/pull/99) removes the readiness polling and proof-step searching |',
-        '| MCP and CLI can point at different environments | [CAP-2921](https://linear.app/diagrid/issue/CAP-2921) | Fixes merged, waiting on validation |',
-        "",
+        '## Still open (2026-12-01)',
+        '',
+        'Everything else from v3 and v4 is fixed: in main up to diagrid-ai#99, or in #98. v3 findings with evidence counts: [`plugin-quality-v3/FINDINGS.md`](plugin-quality-v3/FINDINGS.md).',
+        '',
+        '| What | Ticket | Fix |',
+        '|---|---|---|',
+        "| Copilot confirmed a fresh run's answer instead of the resumed run's (LangGraph durability) | [CAP-2786](https://linear.app/diagrid/issue/CAP-2786) | [diagrid-ai#98](https://github.com/diagridio/diagrid-ai/pull/98) at `f4cbcc4`, re-test running |",
+        '| "App ID" misleads: Codex reported a reused `Agent` as an `App` | [CAP-2876](https://linear.app/diagrid/issue/CAP-2876) | Not filed yet |',
+        '| Earlier runs left seven `Agent` resources in the project | — | Clean the project before the next run |',
+        '',
         "## Coverage (separate from the quality score, NOT run to the v3 standard)",
         "",
         "Run before v3 (2026-11-19 15:35–16:32 PT), Claude only, one run each, MCP not signed in (0 MCP calls), graded by the model's own RESULT. They answer \"does the README work\", not \"how good is the plugin\".",
