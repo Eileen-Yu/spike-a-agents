@@ -22,17 +22,17 @@ The harness grades each run, not the model:
 |---|---|---|
 | **Claude** | **21/21** | Every framework. Median 3.3M tokens in, 4m18s |
 | Copilot | 1/2 | BYOA passed. LangGraph resumed and its run is `COMPLETED`, but Copilot never checked that run's answer and graded itself a fail. 28 min, 11.1M tokens |
-| Codex | not tested | See below |
+| Codex | **2/2** | Re-run on 12-01 with `c01beed` (#98 rebased on #99), after the user-level skills were updated. See below |
 
 Each passing run says in its RESULT how it knew the run resumed. In the ones I read
 (LangGraph and BYOA), the run's history has one `ExecutionStarted`, and the steps that finished
 before the kill did not run again.
 
-**Codex wasn't tested.** Codex also loads user-level skills from `~/.agents/skills`, and that
-copy on this machine still had the old `diagrid-agent-scaffold` and `diagrid-agent-harness`
-skills. Both Codex attempts mixed them in, so neither tests #98. The first attempts also hung
-with no output (they are `fail-noresult`); the second are marked `not-run`. Codex needs a
-re-run after #98 merges and the user-level copy is updated.
+**Codex needed a third try.** Codex also loads user-level skills from `~/.agents/skills`,
+and that copy on this machine still had the old `diagrid-agent-scaffold` and
+`diagrid-agent-harness` skills. The first attempts hung with no output (`fail-noresult`), and
+the second mixed the old skills in (`not-run`). For the third I set the user-level copy to the
+#98 build: LangGraph and BYOA both passed (0.27M and 0.14M tokens, 10m51s and 6m05s).
 
 ## What the runs found in #98, now fixed
 
@@ -81,4 +81,4 @@ cells are `not-run`: the plugin's MCP sign-in did not carry over to `--plugin-di
 
 ## Next
 
-- Merge diagrid-ai#98, update `~/.agents/skills` from main, and re-run the two Codex cells.
+- Merge diagrid-ai#98, then update `~/.agents/skills` from main.

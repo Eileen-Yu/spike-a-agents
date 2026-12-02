@@ -26,3 +26,5 @@ langgraph	copilot	1	fail-crash	Agent	catalyst	changed	-	order-agent	-	11100000	-
 byoa	copilot	1	ok	Agent	catalyst	changed	-	order-agent-byoa	-	4900000	-	byoa-copilot-1.log	2026-11-30T20:45:20-08:00	364	41700	8.35	yes	yes	ok	2	2	b233be5f-f0e8-48c3-90ce-1b2fb7c06df1	COMPLETED
 langgraph	codex	2	not-run(old-global-skills)	App	catalyst	changed	-	order-agent-langgraph-durable	-	186721	-	langgraph-codex-2.log	2026-12-01T11:58:44-08:00	582	(in total)	-	no	yes	ok	1	1	order-42-crash-20261201a	COMPLETED
 byoa	codex	2	not-run(old-global-skills)	App	catalyst	changed	-	order-agent-byoa-runner	-	166638	-	byoa-codex-2.log	2026-12-01T12:10:31-08:00	702	(in total)	-	no	yes	ok	0	0	order-42-crash-20261201-1207	-
+langgraph	codex	3	ok	Agent	catalyst	changed	-	order-agent-langgraph-http	-	266127	-	langgraph-codex-3.log	2026-12-01T16:51:56-08:00	651	(in total)	-	yes	yes	ok	2	2	crash-order-42	COMPLETED
+byoa	codex	3	ok	Agent	catalyst	changed	-	order-agent-byoa	-	140802	-	byoa-codex-3.log	2026-12-01T16:58:06-08:00	365	(in total)	-	yes	yes	ok	2	2	order-42-crash-test	COMPLETED

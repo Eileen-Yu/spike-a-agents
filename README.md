@@ -8,6 +8,7 @@
 
 | | |
 |---|---|
+| **Before and after (CAP-2786)**: v3 vs v4 vs the #98 build, connect and durability | [`results/BEFORE-AFTER.md`](results/BEFORE-AFTER.md) |
 | v4 re-run on plugin 0.12.2: result, what the skills still get wrong, next steps | [`results/plugin-quality-v4/REPORT.md`](results/plugin-quality-v4/REPORT.md) |
 | One-page results: v4 headline, then the v3 matrix, cost and findings | [`results/SUMMARY.md`](results/SUMMARY.md) |
 | Findings with evidence counts → 7 tickets | [`results/plugin-quality-v3/FINDINGS.md`](results/plugin-quality-v3/FINDINGS.md) |
